@@ -83,62 +83,67 @@ class GiftDashboardStore:
 
     def overview(self, guild, aid, code=None, allowed=None):
         alliance, rows = self.roster.members(guild,aid,allowed)
-        auto=False
         with closing(self.connect()) as conn:
             conn.execute("BEGIN")
-            auto_row=conn.execute("SELECT status FROM giftcodecontrol WHERE alliance_id=?",(aid,)).fetchone()
-            auto=bool(auto_row and auto_row[0]==1)
-            if code is None:
-                return {"alliance":alliance,"total":len(rows),"missing":sum(not state_valid(r["kid"]) for r in rows),"auto":auto}
-            entry=conn.execute("SELECT date,validation_status FROM gift_codes WHERE giftcode=?",(code,)).fetchone()
-            if not entry:
-                raise RosterError("禮品碼已不存在，請重新選擇。")
-            cached={}
-            fids=[r["fid"] for r in rows]
-            attempts={}
-            has_attempts=table_exists(conn,"gift_redemption_attempts")
-            has_fence=table_exists(conn,"annaway_claims")
-            fences={}
-            for index in range(0,len(fids),300):
-                chunk=fids[index:index+300]
-                placeholders=",".join("?"*len(chunk))
-                cached.update(conn.execute(f"SELECT fid,status FROM user_giftcodes WHERE giftcode=? AND fid IN ({placeholders})",
-                                          (code,*chunk)).fetchall())
-                if has_attempts:
-                    # Successful claims are FID-wide even after migration. A success
-                    # in the attempt journal can recover a missing legacy cache row.
-                    for fid,status in conn.execute(f"SELECT fid,status FROM gift_redemption_attempts WHERE giftcode=? "
-                        f"AND fid IN ({placeholders}) AND status IN ('SUCCESS','RECEIVED','SAME TYPE EXCHANGE')",
-                        (code,*chunk)):
-                        if cached.get(fid) not in SUCCESS_STATUSES:
-                            cached[fid]=status
-                    for fid,kid,status,updated in conn.execute(f"SELECT fid,kid,status,updated_at FROM gift_redemption_attempts "
-                        f"WHERE giftcode=? AND alliance_id=? AND fid IN ({placeholders})",(code,aid,*chunk)):
-                        attempts[(fid,kid)]=(status,updated)
-                if has_fence:
-                    for fid,status in conn.execute(f"SELECT fid,status FROM annaway_claims WHERE giftcode=? AND fid IN ({placeholders})",(code,*chunk)):
-                        if status in SUCCESS_STATUSES:
-                            cached[fid]=status
-                        elif status in {"SENDING","OUTCOME_UNKNOWN"}:
-                            fences[fid]="OUTCOME_UNKNOWN"
-            by_state=defaultdict(Counter)
-            details=[]
-            last=None
-            statuses={k:v[0] for k,v in attempts.items()}
-            for r in rows:
-                state=normalize_state(r["kid"]) if state_valid(r["kid"]) else None
-                status=classify_member(r,cached.get(r["fid"]),statuses)
-                if status not in SUCCESS_STATUSES and r["fid"] in fences:
-                    status=fences[r["fid"]]
-                updated=attempts.get((r["fid"],state),(None,None))[1]
-                if updated and (last is None or updated>last):
-                    last=updated
-                by_state[state][status]+=1
-                details.append(dict(r,status=status,state=state,updated=updated))
-            return {"alliance":alliance,"total":len(rows),"auto":auto,"code":code,"date":entry[0],
-                    "validation":entry[1] or "pending","counts":Counter(r["status"] for r in details),
-                    "states":dict(by_state),"details":details,"last":last,
-                    "missing":sum(not state_valid(r["kid"]) for r in rows)}
+            return self.snapshot_overview(conn, alliance, rows, code)
+
+    def snapshot_overview(self, conn, alliance, rows, code=None):
+        """The same classification for callers with an existing read transaction."""
+        aid=alliance["alliance_id"]
+        auto=False
+        auto_row=conn.execute("SELECT status FROM giftcodecontrol WHERE alliance_id=?",(aid,)).fetchone()
+        auto=bool(auto_row and auto_row[0]==1)
+        if code is None:
+            return {"alliance":alliance,"total":len(rows),"missing":sum(not state_valid(r["kid"]) for r in rows),"auto":auto}
+        entry=conn.execute("SELECT date,validation_status FROM gift_codes WHERE giftcode=?",(code,)).fetchone()
+        if not entry:
+            raise RosterError("禮品碼已不存在，請重新選擇。")
+        cached={}
+        fids=[r["fid"] for r in rows]
+        attempts={}
+        has_attempts=table_exists(conn,"gift_redemption_attempts")
+        has_fence=table_exists(conn,"annaway_claims")
+        fences={}
+        for index in range(0,len(fids),300):
+            chunk=fids[index:index+300]
+            placeholders=",".join("?"*len(chunk))
+            cached.update(conn.execute(f"SELECT fid,status FROM user_giftcodes WHERE giftcode=? AND fid IN ({placeholders})",
+                                      (code,*chunk)).fetchall())
+            if has_attempts:
+                # Successful claims are FID-wide even after migration. A success
+                # in the attempt journal can recover a missing legacy cache row.
+                for fid,status in conn.execute(f"SELECT fid,status FROM gift_redemption_attempts WHERE giftcode=? "
+                    f"AND fid IN ({placeholders}) AND status IN ('SUCCESS','RECEIVED','SAME TYPE EXCHANGE')",
+                    (code,*chunk)):
+                    if cached.get(fid) not in SUCCESS_STATUSES:
+                        cached[fid]=status
+                for fid,kid,status,updated in conn.execute(f"SELECT fid,kid,status,updated_at FROM gift_redemption_attempts "
+                    f"WHERE giftcode=? AND alliance_id=? AND fid IN ({placeholders})",(code,aid,*chunk)):
+                    attempts[(fid,kid)]=(status,updated)
+            if has_fence:
+                for fid,status in conn.execute(f"SELECT fid,status FROM annaway_claims WHERE giftcode=? AND fid IN ({placeholders})",(code,*chunk)):
+                    if status in SUCCESS_STATUSES:
+                        cached[fid]=status
+                    elif status in {"SENDING","OUTCOME_UNKNOWN"}:
+                        fences[fid]="OUTCOME_UNKNOWN"
+        by_state=defaultdict(Counter)
+        details=[]
+        last=None
+        statuses={k:v[0] for k,v in attempts.items()}
+        for r in rows:
+            state=normalize_state(r["kid"]) if state_valid(r["kid"]) else None
+            status=classify_member(r,cached.get(r["fid"]),statuses)
+            if status not in SUCCESS_STATUSES and r["fid"] in fences:
+                status=fences[r["fid"]]
+            updated=attempts.get((r["fid"],state),(None,None))[1]
+            if updated and (last is None or updated>last):
+                last=updated
+            by_state[state][status]+=1
+            details.append(dict(r,status=status,state=state,updated=updated))
+        return {"alliance":alliance,"total":len(rows),"auto":auto,"code":code,"date":entry[0],
+                "validation":entry[1] or "pending","counts":Counter(r["status"] for r in details),
+                "states":dict(by_state),"details":details,"last":last,
+                "missing":sum(not state_valid(r["kid"]) for r in rows)}
 
     def eligible(self,guild,aid,code,mode,allowed=None):
         result=self.overview(guild,aid,code,allowed)

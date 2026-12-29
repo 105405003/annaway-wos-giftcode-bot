@@ -134,7 +134,7 @@ class UITests(MonitorFixture,unittest.IsolatedAsyncioTestCase):
         self.ui.STORE=self.monitor
     async def asyncTearDown(self):
         self.cleanup_roster()
-    async def respond(self,i,embed,view):
+    async def respond(self,i,embed,view,private=False):
         i.last={"embed":embed,"view":view}
     async def test_monitor_tabs_and_scoped_source_privacy(self):
         self.monitor.record_intake(101,10,True,self.now)

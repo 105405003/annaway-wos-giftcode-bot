@@ -117,8 +117,8 @@ class OpsSession:
         view.button("碼庫▶","cnext",3,disabled=self.code_page+1>=code_pages)
         view.button("更新","refresh",3)
         view.button("任務中心","jobs",4,style=discord.ButtonStyle.primary)
-        view.button("篩選州別","state",4)
-        view.button("清除州別","clear_state",4,disabled=self.state is None)
+        view.button("篩選州別" if self.state is None else f"州別 #{self.state}","state",4)
+        view.button("多碼工作台","portfolio",4)
         view.button("系統監控","monitor",4)
         view.button("返回設定","back",4)
         embed.set_footer(text=f"{FILTERS[self.filter]} · 聯盟 {self.page+1}/{pages} 頁 · 碼庫 {self.code_page+1}/{code_pages} 頁｜本機資料；非即時遊戲狀態")
@@ -201,6 +201,11 @@ class OpsView(discord.ui.View):
                 if action=="back":
                     await interaction.client.get_cog("Alliance")._show_settings_menu(interaction,from_button=True)
                     return
+                if action=="portfolio":
+                    from .portfolio_hub import PortfolioSession
+                    ns=PortfolioSession(s.cog,interaction);ns.state=s.state
+                    await ns.show(interaction)
+                    return
                 if action=="monitor":
                     from .system_monitor_hub import open_monitor_hub
                     await open_monitor_hub(s.cog,interaction)
@@ -260,7 +265,7 @@ class OpsStateModal(discord.ui.Modal):
     def __init__(self,session):
         super().__init__(title="營運總覽｜州別篩選",custom_id=PREFIX+"state:"+secrets.token_hex(6),timeout=300)
         self.session=session
-        self.state=discord.ui.TextInput(label="州別",placeholder="例如 4534",max_length=20)
+        self.state=discord.ui.TextInput(label="州別（留空＝全部）",placeholder="例如 4534",default=str(session.state) if session.state is not None else None,required=False,max_length=20)
         self.add_item(self.state)
 
     async def on_submit(self,interaction):
@@ -269,7 +274,8 @@ class OpsStateModal(discord.ui.Modal):
             s.scope(interaction)
             if s.lock.locked():
                 raise RosterError("總覽更新中，請稍後再試。")
-            state=positive(self.state.value.strip().lstrip("#"),"州別")
+            raw=self.state.value.strip().removeprefix("#")
+            state=positive(raw,"州別") if raw else None
             async with s.lock:
                 s.state,s.page=state,0
                 await s.show(interaction)

@@ -7,7 +7,8 @@ from zoneinfo import ZoneInfo
 import discord
 from .member_hub import permission_scope, notice, clean, COLOR
 from .gift_hub import respond, full_admin
-from utils.system_monitor import MonitorStore, runtime_state, issues
+from utils.system_monitor import MonitorStore, runtime_state, issues, issue_records
+from utils import monitor_preferences as preferences
 from utils.health_monitor import inspect_channel
 from utils.gift_dashboard import LABELS
 from utils.member_management_v2 import RosterError, page_slice
@@ -64,7 +65,10 @@ class MonitorSession:
     async def show(self,interaction,status=None):
         allowed=self.scope(interaction)
         if not interaction.response.is_done() and hasattr(interaction.response,"defer"):
-            await interaction.response.defer(ephemeral=True)
+            if getattr(getattr(getattr(interaction,"message",None),"flags",None),"ephemeral",False):
+                await interaction.response.defer()
+            else:
+                await interaction.response.defer(ephemeral=True,thinking=True)
         data=await asyncio.to_thread(STORE.snapshot,self.guild,allowed)
         if self.scope(interaction)!=allowed:
             raise RosterError("管理範圍已變更。")
@@ -132,20 +136,27 @@ class MonitorSession:
                 channel_id=row[0] if row else None
                 channel=inspect_channel(self.cog.bot,channel_id,self.guild,"progress") if channel_id else None
                 embed.add_field(name="主動通知",value=("已啟用｜"+channel_label(channel["channel"],interaction)+"\n上次通知嘗試："+stamp(row[1])) if channel else "未啟用",inline=False)
-                embed.add_field(name="通知規則",value="每15分鐘檢查一次；同一伺服器每6小時最多嘗試一次。結果不明、工作卡住、排程失敗及本地收碼權限異常才提示；不因無新禮品碼而通知。",inline=False)
+                prefs=await asyncio.to_thread(STORE.alert_preferences,self.guild)
+                if self.scope(interaction)!=allowed or not full_admin(interaction):
+                    raise RosterError("管理權限已變更。")
+                view.pref_snapshot=prefs
+                embed.add_field(name="通知規則",value="每15分鐘檢查；同一伺服器每6小時最多嘗試一次。全等級包含安全與一般檢查；只收安全警示包含結果不明、佇列不可讀、處理器逾期、排程停止／失敗。不因無新禮品碼而通知。",inline=False)
+                embed.add_field(name="通知偏好",value=f"語言：{'English' if prefs.language=='en' else '繁體中文'}｜等級：{'只收安全警示' if prefs.level=='critical' else '全部異常'}\n停用通知時仍可預先設定，不會自動啟用。",inline=False)
                 embed.add_field(name="設定方式",value="在你希望接收管理警示的文字頻道開啟此頁，再啟用。只會發布彙整警示，無 FID、禮品碼、個人或跨伺服器資訊。",inline=False)
                 view.button("使用目前頻道啟用","enable",2,style=discord.ButtonStyle.primary)
                 view.button("停用通知","disable",2,disabled=not channel_id)
+                view.button("切換繁中／English","alert_language",3)
+                view.button("只收安全警示" if prefs.level=="all" else "接收全部異常","alert_level",3)
         for k,label in TABS.items():
             view.button(label,k,0,style=discord.ButtonStyle.primary if k==self.tab else discord.ButtonStyle.secondary)
         view.button("重新整理","refresh",1)
         view.button("返回總覽","back",1)
-        await respond(interaction,embed,view)
+        await respond(interaction,embed,view,private=True)
 
 class MonitorView(discord.ui.View):
     def __init__(self,s):
         super().__init__(timeout=600)
-        self.session=s
+        self.session=s; self.pref_snapshot=None
     def button(self,label,action,row,disabled=False,style=discord.ButtonStyle.secondary):
         b=discord.ui.Button(label=label,custom_id=PREFIX+action,row=row,disabled=disabled,style=style)
         async def callback(interaction): await self.action(interaction,action)
@@ -179,6 +190,16 @@ class MonitorView(discord.ui.View):
                 if action in TABS: s.tab,s.page=action,0
                 elif action=="prev": s.page-=1
                 elif action=="next": s.page+=1
+                elif action in {"alert_language","alert_level"}:
+                    if s.tab!="alerts" or self.pref_snapshot is None or not full_admin(interaction):
+                        raise RosterError("僅管理員可在最新通知設定畫面修改偏好。")
+                    old=self.pref_snapshot
+                    language=("en" if old.language=="zh" else "zh") if action=="alert_language" else old.language
+                    level=("critical" if old.level=="all" else "all") if action=="alert_level" else old.level
+                    if not STORE.configure_preferences(s.guild,language,level,old):
+                        raise RosterError("通知偏好已被更新，請重新整理。")
+                    await s.show(interaction,"通知偏好已儲存；啟用狀態不變。")
+                    return
                 elif action in {"enable","disable"}:
                     if not full_admin(interaction):
                         raise RosterError("只有管理員可修改警示通知。")
@@ -221,18 +242,24 @@ async def send_alerts(cog):
             data=await asyncio.to_thread(store.snapshot,guild,None)
             runtime=runtime_state(cog)
             sources=inspect_sources(cog.bot,guild,data)
-            warnings=issues(data,runtime,[r["status"] for r in sources])
-            if not warnings:
+            prefs=await asyncio.to_thread(store.alert_preferences,guild)
+            records=preferences.filtered(issue_records(data,runtime,[r["status"] for r in sources]),prefs)
+            if not records:
                 continue
-            # Recheck current config and permissions after awaited read.
+            warnings=[preferences.message(r,prefs.language) for r in records]
+            # Recheck current settings and permissions; reservation preserves the existing
+            # six-hour attempt limit even if language, level, or channel changes.
             info=inspect_channel(cog.bot,cid,guild,"progress")
-            if info["status"]!="ok" or not store.reserve_alert(guild,cid):
+            if info["status"]!="ok" or not store.reserve_alert(guild,cid,expected_preferences=prefs):
                 continue
-            if store.alert_channel(guild)!=cid:
+            if store.alert_channel(guild)!=cid or store.alert_preferences(guild)!=prefs:
                 continue
-            embed=discord.Embed(title="WOS｜系統異常提醒",description="\n".join("• "+x for x in warnings)[:1800],
+            info=inspect_channel(cog.bot,cid,guild,"progress")
+            if info["status"]!="ok":continue
+            english=prefs.language=="en"
+            embed=discord.Embed(title="WOS | System alert" if english else "WOS｜系統異常提醒",description="\n".join("• "+x for x in warnings)[:1800],
                 color=0xE7A84F)
-            embed.set_footer(text="請以 /gifts → 系統監控 查看資料與處理建議；未自動重送。")
+            embed.set_footer(text="Use /operations → Monitor for local review. No automatic resend." if english else "請以 /operations → 系統監控 查看資料與處理建議；未自動重送。")
             await asyncio.wait_for(info["channel"].send(embed=embed,allowed_mentions=discord.AllowedMentions.none()),8)
         except Exception as exc:
             cog.logger.warning("GiftOps: monitor alert unavailable: %s",type(exc).__name__)

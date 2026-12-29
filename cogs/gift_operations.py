@@ -2148,6 +2148,11 @@ class GiftOperations(commands.Cog):
     async def gifts_command(self, interaction: discord.Interaction):
         await self.show_gift_menu(interaction)
 
+    @app_commands.command(name="operations", description="跨聯盟多碼營運工作台、優先處理建議")
+    async def operations_command(self, interaction: discord.Interaction):
+        from .portfolio_hub import open_portfolio_hub
+        await open_portfolio_hub(self, interaction)
+
     @app_commands.command(name="health", description="系統健康中心：州別、近期結果、佇列及頻道診斷")
     async def health_command(self, interaction: discord.Interaction):
         from .health_hub import open_health_hub

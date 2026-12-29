@@ -10,6 +10,7 @@ from utils.health_monitor import db_uri
 from utils.member_management_v2 import RosterError
 from utils.gift_redemption_v2 import normalize_state
 from utils.distribution_backoff import summary as distribution_summary
+from utils import monitor_preferences as preferences
 
 KINDS={"validation","recovery"}
 TRIGGERS={"scheduled","startup","manual"}
@@ -33,6 +34,7 @@ class MonitorStore:
                 PRIMARY KEY(guild_id,channel_id))""")
             c.execute("""CREATE TABLE IF NOT EXISTS annaway_monitor_alerts(
                 guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, last_attempt REAL)""")
+            preferences.ensure(c)
 
     def recover(self,now=None):
         """Called once after acquiring existing single-worker lock."""
@@ -95,12 +97,23 @@ class MonitorStore:
                 return []
             return c.execute("SELECT guild_id,channel_id FROM annaway_monitor_alerts WHERE channel_id>0").fetchall()
 
-    def reserve_alert(self,guild,channel,now=None):
+    def alert_preferences(self,guild):
+        with closing(self.dashboard.connect()) as c:
+            return preferences.read(c,guild)
+
+    def configure_preferences(self,guild,language,level,expected=None):
+        with closing(self.dashboard.connect(True)) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            return preferences.write(c,guild,language,level,expected)
+
+    def reserve_alert(self,guild,channel,now=None,expected_preferences=None):
         """At most one alert attempt every six hours per guild (even ambiguous send)."""
         now=time.time() if now is None else now
         with closing(self.dashboard.connect(True)) as c,c:
             c.execute("PRAGMA synchronous=FULL")
             c.execute("BEGIN IMMEDIATE")
+            if expected_preferences is not None and preferences.read(c,guild)!=expected_preferences:
+                return False
             return c.execute("""UPDATE annaway_monitor_alerts SET last_attempt=?
                 WHERE guild_id=? AND channel_id=? AND channel_id>0
                 AND (last_attempt IS NULL OR last_attempt<=?)""",(now,guild,channel,now-ALERT_INTERVAL)).rowcount==1
@@ -181,35 +194,31 @@ def runtime_state(cog):
             "validation":stamp(getattr(cog,"periodic_validation_loop",None)),
             "recovery":stamp(getattr(cog,"auto_retry_redemption_loop",None))}
 
-def issues(data,runtime,source_states):
-    """Never infer outage from quiet source or empty queue. Thresholds are review indicators."""
-    q=data["queue"]
-    result=[]
-    if not q["available"]:
-        result.append("持久化工作資料不可讀")
-    elif q["unreadable"]:
-        result.append("部分工作內容無法讀取")
-    if data["unknown"]:
-        result.append(f"{data['unknown']} 筆送出結果不明（禁止自動重送）")
+def issue_records(data,runtime,source_states):
+    """Structured, language-independent local review signals, not a live API test."""
+    q=data["queue"];result=[]
+    def add(kind,count=1):
+        result.append({"kind":kind,"count":count})
+    if not q["available"]:add("queue_unavailable")
+    elif q["unreadable"]:add("queue_unreadable",q["unreadable"])
+    if data["unknown"]:add("unknown",data["unknown"])
     api_errors=sum(data.get("recent",{}).get(status,0) for status in ("ACCESS_DENIED","SIGN_ERROR","UNKNOWN_API_RESPONSE"))
-    if api_errors:
-        result.append(f"近24小時有 {api_errors} 筆 API 拒絕、簽章或未知回應紀錄（請檢查）")
+    if api_errors:add("api_errors",api_errors)
     if q["available"]:
         now=data["now"]
         overdue=sum(j["state"]=="queued" and j["due"] is not None and now-j["due"]>1800 for j in q["jobs"])
         stale=sum(j["state"]=="running" and j["updated"] is not None and now-j["updated"]>7200 for j in q["jobs"])
-        if overdue and not runtime["worker"]:
-            result.append(f"{overdue} 批工作逾期超過30分鐘且處理器未運行")
-        if stale:
-            result.append(f"{stale} 批執行超過2小時（請檢查是否限流或卡住）")
+        if overdue and not runtime["worker"]:add("overdue",overdue)
+        if stale:add("stale",stale)
     if runtime["ready"]:
-        for key,label in (("recovery","自動恢復"),("validation","定期驗證")):
-            if runtime[key]["status"] in {"stopped","failed"}:
-                result.append(f"{label}排程已停止或失敗")
+        for key in ("recovery","validation"):
+            if runtime[key]["status"] in {"stopped","failed"}:add(key)
     bad=sum(s in {"outside","no_view","no_history","no_reply","unsupported"} for s in source_states)
-    if bad:
-        result.append(f"{bad} 個本地收碼設定需要檢查")
+    if bad:add("sources",bad)
     return result
+
+def issues(data,runtime,source_states):
+    return [preferences.message(r) for r in issue_records(data,runtime,source_states)]
 
 def begin_run(cog,kind,trigger):
     try:

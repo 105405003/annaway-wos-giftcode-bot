@@ -103,6 +103,7 @@ class GiftSession:
         view=GiftView(self)
         embed=discord.Embed(title="禮品碼管理中心",description="選擇要管理的聯盟。",color=COLOR)
         if self.aid is None:
+            view.button("多碼工作台","portfolio",0)
             page,self.apage,pages=page_slice(alliances,self.apage,25)
             if page:
                 view.select("選擇聯盟",[discord.SelectOption(label=str(r["name"] or "未命名")[:100],value=str(r["alliance_id"])) for r in page],"alliance",1)
@@ -125,6 +126,7 @@ class GiftSession:
             view.button("新增共用碼","add",0,style=discord.ButtonStyle.success)
             view.button("聯盟總覽","server",0)
             view.button("兌換設定","settings",0)
+            view.button("多碼工作台","portfolio",0)
             shown=[r for r in codes if self.code_filter=="all" or r["validation"]==self.code_filter]
             page,self.cpage,pages=page_slice(shown,self.cpage,20)
             if page:
@@ -320,6 +322,10 @@ class GiftView(discord.ui.View):
                 STORE.roster.members(s.guild,aid,allowed)
                 s.aid,s.code,s.cpage=aid,None,0
                 s.reset_details()
+            elif action=="portfolio":
+                from .portfolio_hub import open_portfolio_hub
+                await open_portfolio_hub(s.cog,interaction)
+                return
             elif action in {"switch","server"}:
                 from .ops_hub import open_ops_hub
                 await open_ops_hub(s.cog,interaction,s.code)
