@@ -90,6 +90,39 @@ class MemberStore:
             raise RosterError("找不到唯一聯盟，請確認聯盟完整名稱或聯絡管理員。")
         return matches[0]["alliance_id"]
 
+    def alliance_default_state(self, guild, aid, allowed=None):
+        """Legacy alliance_list.kid is a reference only; never a member state."""
+        with self.connect() as conn:
+            self.check_alliance(conn, guild, aid, allowed)
+            columns = {r[1] for r in conn.execute("PRAGMA roster_alliances.table_info(alliance_list)")}
+            if "kid" not in columns:
+                return None
+            row = conn.execute("SELECT kid FROM roster_alliances.alliance_list WHERE alliance_id=? AND discord_server_id=?",
+                               (aid, guild)).fetchone()
+            return normalize_state(row[0]) if row else None
+
+    def register_legacy(self, guild, aid, fid, state=None, *, actor):
+        """Support explicit 'state FID' legacy messages without external lookup.
+        FID-only is an acknowledgment for an existing same-alliance member.
+        Never move/update an existing FID from incomplete public input."""
+        fid = positive(fid, "FID")
+        positive(actor, "登記者")
+        state = positive(state, "州別") if state is not None and str(state).strip() else None
+        with self.connect(True) as conn:
+            self.check_alliance(conn, guild, aid)
+            current = self.current_fid(conn, fid)
+            if current:
+                if str(current["alliance"]) == str(aid) and state_valid(current["kid"]) and (
+                    state is None or state == normalize_state(current["kid"])
+                ):
+                    return "existing"
+                raise RosterError("此 FID 需完整登記或管理員確認；請使用 FID | 州別 | 遊戲暱稱。")
+            if state is None:
+                raise RosterError("請提供實際州別，例如 4534 FID，或 FID | 州別 | 遊戲暱稱。")
+            conn.execute("INSERT INTO users (fid,nickname,kid,furnace_lv,alliance) VALUES (?,?,?,?,?)",
+                         (fid, f"FID {fid}（待補暱稱）", state, 0, str(aid)))
+            return "created_placeholder"
+
     def members(self, guild, aid, allowed=None):
         with self.connect() as conn:
             alliance = self.check_alliance(conn, guild, aid, allowed)

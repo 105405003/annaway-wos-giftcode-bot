@@ -110,6 +110,9 @@ class HubSession:
             state_text = " · ".join(f"#{state}: {count}" for state, count in states.most_common(6)) or "尚無已填州別"
             if len(states) > 6:
                 state_text += f" · 另有 {len(states)-6} 州"
+            default_state = STORE.alliance_default_state(self.guild, self.aid, allowed)
+            if default_state is not None:
+                state_text += f"\n聯盟參考州別：#{default_state}（成員以個別州別為準）"
             embed.add_field(name="州別分布", value=state_text[:1024], inline=False)
             embed.add_field(name="自動禮品碼兌換", value=auto_status(self.aid), inline=False)
             if missing:

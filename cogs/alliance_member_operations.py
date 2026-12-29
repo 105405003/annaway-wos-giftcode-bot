@@ -51,9 +51,13 @@ class AllianceMemberOperations(commands.Cog):
         try:
             if interaction.guild_id is None:
                 raise RosterError("請在伺服器頻道使用 /add。")
-            if not state or not nickname:
-                raise RosterError("請使用 /add 並填寫州別與遊戲暱稱。")
             aid = STORE.resolve_alliance(interaction.guild_id, oper1)
+            if not nickname:
+                outcome = STORE.register_legacy(interaction.guild_id, aid, oper2, state or None, actor=interaction.user.id)
+                await notice(interaction, "此 FID 已在聯盟登記。" if outcome=="existing" else "✅ 已登記州別；暱稱待補，可於 /members 編輯。")
+                return
+            if not state:
+                raise RosterError("請填寫實際州別；不使用聯盟州別猜測。")
             try:
                 allowed = permission_scope(interaction)
                 admin = True

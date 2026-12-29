@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 from i18n_manager import i18n, _
 from permission_manager import permission_manager, PermissionLevel
+from utils.member_management_v2 import positive, RosterError
 from utils.permissions import (
     requires_annaway_role,
     requires_annaway_role_button,
@@ -14,8 +15,8 @@ from utils.permissions import (
 )
 
 class AllianceModal(discord.ui.Modal):
-    def __init__(self, title: str, default_name: str = "", default_interval: str = "0"):
-        super().__init__(title=title)
+    def __init__(self, title: str, default_name: str = "", default_interval: str = "0", default_kid: str = ""):
+        super().__init__(title=title, timeout=120)
         
         self.name = discord.ui.TextInput(
             label=_("alliance_name", "LABEL"),
@@ -32,14 +33,19 @@ class AllianceModal(discord.ui.Modal):
             required=True
         )
         self.add_item(self.interval)
+        self.kid = discord.ui.TextInput(
+            label="聯盟參考州別（選填）", placeholder="例如 4534；不會自動覆蓋成員州別",
+            default=default_kid or None, required=False, max_length=19
+        )
+        self.add_item(self.kid)
+
+    def get_kid(self):
+        value = self.kid.value.strip()
+        return positive(value, "州別") if value else None
 
     async def on_submit(self, interaction: discord.Interaction):
         self.interaction = interaction
         
-    async def wait(self):
-        # Compatibility method for older code
-        pass
-
 class Alliance(commands.Cog):
     def __init__(self, bot, conn):
         self.bot = bot
@@ -63,7 +69,8 @@ class Alliance(commands.Cog):
             CREATE TABLE IF NOT EXISTS alliance_list (
                 alliance_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT UNIQUE NOT NULL,
-                discord_server_id INTEGER
+                discord_server_id INTEGER,
+                kid INTEGER
             )
         """)
         self.conn.commit()
@@ -73,7 +80,9 @@ class Alliance(commands.Cog):
         columns = [info[1] for info in self.c.fetchall()]
         if "discord_server_id" not in columns:
             self.c.execute("ALTER TABLE alliance_list ADD COLUMN discord_server_id INTEGER")
-            self.conn.commit()
+        if "kid" not in columns:
+            self.c.execute("ALTER TABLE alliance_list ADD COLUMN kid INTEGER")
+        self.conn.commit()
 
     @requires_annaway_role()
     async def view_alliances(self, interaction: discord.Interaction):
@@ -92,7 +101,7 @@ class Alliance(commands.Cog):
         try:
             # ✨ A1 FIX: 所有用戶（包括 global admin）都只能看到當前 guild 的聯盟
             query = """
-                SELECT a.alliance_id, a.name, COALESCE(s.interval, 0) as interval
+                SELECT a.alliance_id, a.name, COALESCE(s.interval, 0) as interval, a.kid
                 FROM alliance_list a
                 LEFT JOIN alliancesettings s ON a.alliance_id = s.alliance_id
                 WHERE a.discord_server_id = ?
@@ -103,13 +112,13 @@ class Alliance(commands.Cog):
             alliances = self.c.fetchall()
 
             alliance_list = ""
-            for alliance_id, name, interval in alliances:
+            for alliance_id, name, interval, kid in alliances:
                 
                 self.c_users.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,))
                 member_count = self.c_users.fetchone()[0]
                 
                 interval_text = f"{interval} minutes (legacy sync paused)" if interval > 0 else "No automatic control"
-                alliance_list += f"🛡️ **{alliance_id}: {name}**\n👥 Members: {member_count}\n⏱️ Control Interval: {interval_text}\n\n"
+                alliance_list += f"🛡️ **{alliance_id}: {name}**\n參考州別：{kid or '未設定'}\n👥 Members: {member_count}\n⏱️ Control Interval: {interval_text}\n\n"
 
             if not alliance_list:
                 alliance_list = "No alliances found."
@@ -665,15 +674,15 @@ class Alliance(commands.Cog):
         modal = AllianceModal(title=_("add_alliance", "BUTTON"))
         await interaction.response.send_modal(modal)
         
-        # 等待 modal 提交
-        modal_interaction = None
-        while not hasattr(modal, 'interaction') or modal.interaction is None:
-            await asyncio.sleep(0.1)
+        # Dismiss/timeout is cancellation, not an indefinite background task.
+        if await modal.wait() or not hasattr(modal, "interaction"):
+            return
         modal_interaction = modal.interaction
 
         try:
             alliance_name = modal.name.value.strip()
             interval = int(modal.interval.value.strip())
+            kid = modal.get_kid()
 
             # 檢查聯盟名稱是否已存在（同 guild 內）
             guild_id = interaction.guild.id if interaction.guild else -1
@@ -690,9 +699,9 @@ class Alliance(commands.Cog):
                 return
 
             # 直接創建聯盟，不再選擇頻道
-            self.c.execute("""INSERT INTO alliance_list (name, discord_server_id)
-                VALUES (?, ?)
-            """, (alliance_name, interaction.guild.id))
+            self.c.execute("""INSERT INTO alliance_list (name, discord_server_id, kid)
+                VALUES (?, ?, ?)
+            """, (alliance_name, interaction.guild.id, kid))
             alliance_id = self.c.lastrowid
             self.conn.commit()
 
@@ -848,22 +857,27 @@ class Alliance(commands.Cog):
                     """, (alliance_id,))
                     settings_data = self.c.fetchone()
                     
+                    self.c.execute("SELECT kid FROM alliance_list WHERE alliance_id=? AND discord_server_id=?", (alliance_id, select_interaction.guild_id))
+                    kid_row = self.c.fetchone()
+                    if kid_row is None:
+                        await select_interaction.response.send_message("無法存取此聯盟。", ephemeral=True)
+                        return
                     modal = AllianceModal(
                         title=_("edit_alliance", "BUTTON"),
                         default_name=alliance_data[1],
-                        default_interval=str(settings_data[0] if settings_data else 0)
+                        default_interval=str(settings_data[0] if settings_data else 0),
+                        default_kid=str(kid_row[0]) if kid_row[0] else ""
                     )
                     await select_interaction.response.send_modal(modal)
                     
-                    # 等待 modal 提交
-                    modal_interaction = None
-                    while not hasattr(modal, 'interaction') or modal.interaction is None:
-                        await asyncio.sleep(0.1)
+                    if await modal.wait() or not hasattr(modal, "interaction"):
+                        return
                     modal_interaction = modal.interaction
 
                     try:
                         alliance_name = modal.name.value.strip()
                         interval = int(modal.interval.value.strip())
+                        kid = modal.get_kid()
 
                         # 檢查聯盟名稱是否已存在且不是當前聯盟（同 guild 內）
                         guild_id = interaction.guild.id if interaction.guild else -1
@@ -885,7 +899,7 @@ class Alliance(commands.Cog):
                         channel_id = global_gift_channel[0] if global_gift_channel and global_gift_channel[0] else None
 
                         # 更新聯盟名稱
-                        self.c.execute("UPDATE alliance_list SET name = ? WHERE alliance_id = ?", (alliance_name, alliance_id))
+                        self.c.execute("UPDATE alliance_list SET name = ?, kid = COALESCE(?, kid) WHERE alliance_id = ? AND discord_server_id = ?", (alliance_name, kid, alliance_id, guild_id))
                         self.conn.commit()
                         
                         # 更新或創建聯盟設定
@@ -912,6 +926,7 @@ class Alliance(commands.Cog):
                         info_section = (
                             f"**🛡️ 聯盟名稱**\n{alliance_name}\n\n"
                             f"**🔢 聯盟ID**\n{alliance_id}\n\n"
+                            f"**聯盟參考州別**\n{kid or kid_row[0] or '未設定'}\n\n"
                             f"**📢 使用頻道**\n{'全域禮品碼頻道' if channel_id else '未設定'}\n\n"
                             f"**⏱️ 控制間隔**\n{interval} 分鐘"
                         )

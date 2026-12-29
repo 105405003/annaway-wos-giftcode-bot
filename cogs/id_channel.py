@@ -12,6 +12,18 @@ from discord.ext import tasks
 from utils.permissions import check_permission
 from utils.member_management_v2 import MemberStore, RosterError
 
+def parse_registration_message(content):
+    """Current pipe format plus the legacy state/FID and FID-only forms."""
+    parts = [part.strip() for part in content.split("|", 2)]
+    if len(parts) == 3 and all(parts):
+        return ("full", parts[0], parts[1], parts[2])
+    words = content.replace(",", " ").split()
+    if len(words) == 2 and all(word.isascii() and word.isdecimal() for word in words):
+        return ("legacy", words[1], words[0], None)
+    if len(words) == 1 and words[0].isascii() and words[0].isdecimal():
+        return ("legacy", words[0], None, None)
+    raise RosterError("請使用 FID | 州別 | 遊戲暱稱，或舊格式：州別 FID。")
+
 
 class IDChannel(commands.Cog):
     def __init__(self, bot):
@@ -108,14 +120,16 @@ class IDChannel(commands.Cog):
                                  (message.guild.id, message.channel.id)).fetchone()
             if row is None:
                 return
-            parts = [part.strip() for part in message.content.split("|", 2)]
-            if len(parts) != 3:
-                await message.reply("請使用 `FID | 州別 | 遊戲暱稱` 格式，或使用 /add。", delete_after=20, mention_author=False)
-                return
-            fid, state, nickname = parts
-            result = MemberStore().register(message.guild.id, row[0], fid, nickname, state, actor=message.author.id)
-            await message.add_reaction("✅" if result == "created" else "🕒")
-            if result in {"pending","already_pending"}:
+            mode, fid, state, nickname = parse_registration_message(message.content)
+            store = MemberStore()
+            if mode == "legacy":
+                result = store.register_legacy(message.guild.id, row[0], fid, state, actor=message.author.id)
+            else:
+                result = store.register(message.guild.id, row[0], fid, nickname, state, actor=message.author.id)
+            await message.add_reaction("✅" if result in {"created","created_placeholder","existing"} else "🕒")
+            if result == "created_placeholder":
+                await message.reply("已按你提供的州別登記；暱稱待補，可請管理員於 /members 編輯。", delete_after=30, mention_author=False)
+            elif result in {"pending","already_pending"}:
                 await message.reply("此 FID 有待審核申請，請管理員至 /members 審核。", delete_after=20, mention_author=False)
         except (RosterError, sqlite3.Error) as exc:
             text = str(exc) if isinstance(exc, RosterError) else "暫時無法登記，請稍後重試。"
