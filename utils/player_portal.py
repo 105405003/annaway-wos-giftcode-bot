@@ -156,10 +156,23 @@ class PlayerStore:
             if current is not None and (str(current["alliance"])!=str(r["alliance_id"]) or normalize_state(current["kid"])!=r["kid"]):
                 raise RosterError("名單資料不符，請使用既有成員編輯／移轉流程確認後再審核。")
             old=c.execute("SELECT * FROM annaway_player_links WHERE fid=? AND active=1",(r["fid"],)).fetchone()
-            if old and (old["discord_id"]!=r["discord_id"] or old["guild_id"]!=guild or old["alliance_id"]!=r["alliance_id"]):
-                raise RosterError("無法核准此綁定；需先由原有權限方或本人解除現有綁定。")
-            count=c.execute("SELECT COUNT(*) FROM annaway_player_links WHERE discord_id=? AND active=1 AND fid<>?",
-                            (r["discord_id"],r["fid"])).fetchone()[0]
+            if old:
+                # Whole-alliance guild reassignment does not touch users.sqlite.
+                # A link that no longer grants access must not block a manually
+                # verified new registration in the current owning guild.
+                old_binding=self.roster.current_binding(c,old["alliance_id"])
+                live=(current is not None and str(current["alliance"])==str(old["alliance_id"])
+                      and normalize_state(current["kid"])==old["kid"] and old_binding is not None
+                      and old_binding["discord_server_id"]==old["guild_id"])
+                if live and (old["discord_id"]!=r["discord_id"] or old["guild_id"]!=guild or old["alliance_id"]!=r["alliance_id"]):
+                    raise RosterError("無法核准此綁定；需先由原有權限方或本人解除現有綁定。")
+                if not live:
+                    c.execute("UPDATE annaway_player_links SET active=0,ended=?,ended_by=? WHERE fid=?",(now,actor,r["fid"]))
+            count=c.execute("""SELECT COUNT(*) FROM annaway_player_links l JOIN users u ON u.fid=l.fid
+                JOIN roster_alliances.alliance_list a ON a.alliance_id=l.alliance_id
+                WHERE l.discord_id=? AND l.active=1 AND l.fid<>? AND a.discord_server_id=l.guild_id
+                AND CAST(u.alliance AS TEXT)=CAST(l.alliance_id AS TEXT) AND CAST(u.kid AS TEXT)=CAST(l.kid AS TEXT)""",
+                (r["discord_id"],r["fid"])).fetchone()[0]
             if count>=MAX_LINKS:raise RosterError("已達綁定角色上限，請先解除不用的角色。")
             if current is None:
                 if table_exists(c,"member_move_requests") and c.execute(

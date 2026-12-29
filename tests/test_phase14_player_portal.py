@@ -132,6 +132,16 @@ class StoreTests(PortalFixture,unittest.TestCase):
     def test_request_rate_limit(self):
         for n in range(MAX_PENDING):self.apply(fid=400+n,now=1000+n)
         with self.assertRaisesRegex(RosterError,"上限"):self.apply(fid=999,now=1010)
+    def test_whole_alliance_guild_reassignment_reapproval(self):
+        self.bind()
+        with sqlite3.connect("db/alliance.sqlite") as c:
+            c.execute("UPDATE alliance_list SET discord_server_id=202 WHERE alliance_id=1")
+        self.assertEqual(self.players.links(101,11),[])
+        self.assertEqual(self.players.links(202,11),[])
+        rid=self.apply(guild=202,aid=1,actor=11)
+        self.approve(rid,guild=202)
+        self.assertEqual(self.players.links(202,11)[0]["fid"],100)
+        self.assertEqual(self.players.links(101,11),[])
     def test_audit_only_current_scope(self):
         rid=self.apply();self.approve(rid)
         foreign=self.apply(guild=202,aid=3,actor=12,fid=200,name="Other",state=5001)
