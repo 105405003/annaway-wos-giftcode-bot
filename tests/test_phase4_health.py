@@ -129,7 +129,9 @@ class HealthStoreTests(HealthFixture,unittest.TestCase):
         with sqlite3.connect("db/alliance.sqlite") as conn:
             self.assertEqual(conn.execute("SELECT channel_id,interval FROM alliancesettings WHERE alliance_id=1").fetchone(),(10,30))
         self.assertEqual(self.health.config(101,1)["global_id"],12)
-        with self.assertRaises(RosterError): self.health.save_channel(101,2,11,"intake")
+        self.health.save_channel(101,2,11,"intake")
+        self.assertEqual(self.health.config(101,2)["intake_id"],11)
+        self.assertEqual(self.health.config(101,1)["intake_id"],11)
         with self.assertRaises(RosterError): self.health.save_channel(101,3,10,"progress")
         with self.assertRaises(RosterError): self.health.save_channel(101,2,10,"progress",{1})
 

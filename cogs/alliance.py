@@ -332,85 +332,8 @@ class Alliance(commands.Cog):
             except:
                 pass  # 靜默失敗
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        """監聽頻道中的禮品碼訊息"""
-        try:
-            # 忽略機器人自己發送的訊息
-            if message.author.bot:
-                return
-            
-            # 檢查是否設定在全域禮品碼頻道
-            self.c_settings.execute("SELECT global_gift_code_channel FROM botsettings WHERE id = 1")
-            result = self.c_settings.fetchone()
-            
-            if not result or not result[0]:
-                return  # 沒有設定全域禮品碼頻道
-            
-            global_channel_id = result[0]
-            
-            # 檢查是否在指定的全域頻道中
-            if message.channel.id != global_channel_id:
-                return
-            
-            # 檢查訊息是否包含 "Code: " 格式
-            content = message.content.strip()
-            if not content.startswith("Code:"):
-                return
-            
-            # 提取禮品碼
-            code = content[5:].strip()  # 移除 "Code:" 並去除空白
-            if not code:
-                return
-            
-            print(f"[全域監聽器] 檢測到禮品碼: {code} 在頻道 {message.channel.name}")
-            
-            # 使用 gift_operations 的驗證佇列
-            gift_cog = self.bot.get_cog('GiftOperations')
-            if not gift_cog:
-                print("[全域監聽器] GiftOperations cog 未找到")
-                return
-            
-            # 將禮品碼加入驗證佇列
-            # 使用 'global' 作為來源標記
-            queued=await gift_cog.add_to_validation_queue(
-                giftcode=code,
-                source='global_channel',
-                message=message,
-                channel=message.channel,
-                operation_type='automatic',
-                alliance_id=None,  # 全域禮品碼適用於所有聯盟
-                interaction=None
-            )
-            
-            if not queued:
-                return
-            print(f"[全域監聽器] 禮品碼 {code} 已加入驗證佇列")
-            
-            # 發送確認訊息
-            embed = discord.Embed(
-                title="🎁 全域禮品碼檢測",
-                description=(
-                    f"檢測到禮品碼: **{code}**\n\n"
-                    f"🔍 **狀態**: 已加入驗證佇列\n"
-                    f"⏰ **檢測時間**: <t:{int(discord.utils.utcnow().timestamp())}:R>\n\n"
-                    f"📋 **流程**:\n"
-                    f"1️⃣ 驗證禮品碼有效性\n"
-                    f"2️⃣ 為所有已啟用的聯盟兌換\n"
-                    f"3️⃣ 回報兌換結果\n\n"
-                    f"⌛ 請稍候，處理中..."
-                ),
-                color=discord.Color.blue()
-            )
-            embed.set_footer(text=f"來源: {message.author.display_name} | 全域禮品碼頻道")
-            
-            try:
-                await message.reply(embed=embed)
-            except Exception as e:
-                print(f"[全域監聽器] Error sending confirmation: {e}")
-            
-        except Exception as e:
-            print(f"Error in on_message: {e}")
+    # GiftOperations owns both local and global intake. One Discord message
+    # must not be queued twice when a channel is configured for both purposes.
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):

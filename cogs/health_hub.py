@@ -204,7 +204,7 @@ class HealthSession:
                 view.button("設定收碼頻道","intake_config",2,disabled=not full_admin(interaction))
                 view.button("設定進度頻道","progress_config",2,disabled=not full_admin(interaction))
                 view.button("聯盟設定精靈","setup",2,disabled=not full_admin(interaction))
-                embed.add_field(name="收碼方式",value="聯盟收碼頻道可貼單行代碼或 Code: 代碼；共用頻道使用 Code: 代碼。共用來源設定不在此頁修改。",inline=False)
+                embed.add_field(name="收碼方式",value="聯盟收碼頻道可共用，可貼單行代碼或 Code: 代碼；全域收碼頻道使用 Code: 代碼。禮品碼進入共用碼庫，所有已啟用自動兌換的聯盟依合格成員處理。",inline=False)
             view.button("切換聯盟","switch",0,disabled=len(alliances)<2)
             view.button("篩選州別","state",0)
             view.button("清除州別","clear_state",0,disabled=self.state is None)
@@ -387,7 +387,7 @@ class ChannelConfigView(HealthView):
         self.authorize(interaction)
         self.clear_items()
         title="收碼頻道" if self.purpose=="intake" else "進度頻道"
-        description="選擇本伺服器可用的文字頻道，確認後才會儲存。此操作不修改共用頻道設定。"
+        description="選擇本伺服器可用的文字頻道，可與其他聯盟共用。確認後只會修改此聯盟的設定。"
         if self.selected is not None:
             channel=self.validate_channel(interaction,self.selected)
             description+=f"\n目前選取：#{clean(channel.name,60)}"

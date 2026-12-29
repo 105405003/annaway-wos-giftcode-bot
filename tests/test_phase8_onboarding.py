@@ -48,14 +48,20 @@ class SetupStoreTests(SetupFixture,unittest.TestCase):
                 self.setup.create(101,"ARC",4534,a,b,True)
         self.assertEqual(self.query("alliance","SELECT name FROM alliance_list WHERE name='ARC'"),[])
 
-    def test_conflict_rolls_back_creation_and_existing(self):
-        with self.assertRaises(RosterError):
+    def test_shared_intake_preserves_existing_bindings(self):
+        aid=self.setup.create(101,"ARC",4534,10,11,True)
+        self.assertEqual(self.setup.load(101,aid),("ARC",10,11,True))
+        before=self.setup.load(101,2)
+        self.setup.save(101,2,before,10,11,True)
+        self.assertEqual(self.setup.load(101,2),("ICE",10,11,True))
+        self.assertEqual(self.setup.load(101,1),("KOR",10,11,True))
+
+    def test_sql_error_rolls_back_creation(self):
+        with sqlite3.connect("db/giftcode.sqlite") as conn:
+            conn.execute("CREATE TRIGGER fail_setup BEFORE INSERT ON giftcode_channel BEGIN SELECT RAISE(ABORT,'injected failure'); END")
+        with self.assertRaises(sqlite3.Error):
             self.setup.create(101,"ARC",4534,10,11,True)
         self.assertEqual(self.query("alliance","SELECT name FROM alliance_list WHERE name='ARC'"),[])
-        before=self.setup.load(101,2)
-        with self.assertRaises(RosterError):
-            self.setup.save(101,2,before,10,11,True)
-        self.assertEqual(self.setup.load(101,2),before)
 
     def test_existing_no_member_or_redemption_mutations(self):
         before=self.query("users","SELECT * FROM users")

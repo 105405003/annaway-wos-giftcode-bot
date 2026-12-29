@@ -93,8 +93,8 @@ class AllianceSetupView(discord.ui.View):
                          "選擇頻道並確認自動兌換；按下儲存前不會修改既有設定。"),color=COLOR)
         if new:
             embed.add_field(name="參考州別",value=f"#{self.kid}" if self.kid else "未指定",inline=False)
-        embed.add_field(name="收碼頻道",value=self.line(interaction,self.intake,"intake")+"\n接收此聯盟提交的禮品碼。",inline=False)
-        embed.add_field(name="進度頻道",value=self.line(interaction,self.progress,"progress")+"\n顯示兌換進度與結果。可與收碼頻道相同。",inline=False)
+        embed.add_field(name="收碼頻道",value=self.line(interaction,self.intake,"intake")+"\n接收禮品碼，可與其他聯盟共用。",inline=False)
+        embed.add_field(name="進度頻道",value=self.line(interaction,self.progress,"progress")+"\n顯示兌換進度與結果。可與收碼頻道或其他聯盟共用。",inline=False)
         before="尚未建立" if new else ("已啟用" if self.expected[3] else "已停用")
         embed.add_field(name="自動兌換",value=f"目前：{before}\n啟用後會依現有佇列與排程處理；停用不會取消已送出請求。",inline=False)
         self.selector("選擇收碼頻道","intake",0)

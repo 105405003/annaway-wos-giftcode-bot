@@ -64,8 +64,6 @@ class AllianceSetupStore:
 
     @staticmethod
     def write(conn,aid,intake,progress,enabled):
-        if intake is not None and conn.execute("SELECT 1 FROM setup_gifts.giftcode_channel WHERE channel_id=? AND alliance_id<>?",(intake,aid)).fetchone():
-            raise RosterError("此收碼頻道已屬於其他聯盟，請選擇另一個。")
         if intake is None:
             conn.execute("DELETE FROM setup_gifts.giftcode_channel WHERE alliance_id=?",(aid,))
         elif not conn.execute("UPDATE setup_gifts.giftcode_channel SET channel_id=? WHERE alliance_id=?",(intake,aid)).rowcount:

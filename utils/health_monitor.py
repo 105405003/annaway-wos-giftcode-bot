@@ -303,8 +303,6 @@ class HealthStore:
             if row is None:
                 raise RosterError("聯盟綁定已變更，請重新整理。")
             if purpose=="intake":
-                if db.execute("SELECT 1 FROM giftcode_channel WHERE channel_id=? AND alliance_id<>?",(channel_id,aid)).fetchone():
-                    raise RosterError("此頻道已有其他收碼設定，請選擇另一個頻道。")
                 if not db.execute("UPDATE giftcode_channel SET channel_id=? WHERE alliance_id=?",(channel_id,aid)).rowcount:
                     db.execute("INSERT INTO giftcode_channel(alliance_id,channel_id) VALUES(?,?)",(aid,channel_id))
             else:

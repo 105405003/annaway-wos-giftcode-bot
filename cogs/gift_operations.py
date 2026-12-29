@@ -687,6 +687,7 @@ class GiftOperations(commands.Cog):
         self.logger.info("GiftOps Cog: on_ready triggered.")
         try:
             self.logger.info("GiftOps: state-aware redemption enabled; legacy CAPTCHA settings retained but unused.")
+            self.logger.info("GiftOps: Phase 8 shared local/global intake enabled")
 
             # Gift Code Channel Validation
             self.logger.info("Validating gift code channels...")
@@ -738,41 +739,53 @@ class GiftOperations(commands.Cog):
             if message.author.bot or not message.guild:
                 return
 
-            self.cursor.execute("SELECT alliance_id FROM giftcode_channel WHERE channel_id = ?", (message.channel.id,))
-            channel_info = self.cursor.fetchone()
-            if not channel_info:
-                return
-            binding=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(channel_info[0],)).fetchone()
-            if not binding or binding[0]!=message.guild.id:
-                self.logger.warning("GiftOps: ignored stale or cross-guild intake channel configuration")
+            # A channel may serve multiple alliances. A stale/foreign mapping
+            # must not mask another valid mapping. Codes enter a shared library,
+            # so one message produces ONE validation job, not one per alliance.
+            bindings=self.cursor.execute(
+                "SELECT alliance_id FROM giftcode_channel WHERE channel_id=?",
+                (message.channel.id,)).fetchall()
+            local=False
+            for (aid,) in bindings:
+                owner=self.alliance_cursor.execute(
+                    "SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(aid,)).fetchone()
+                if owner and owner[0]==message.guild.id:
+                    local=True
+                    break
+            global_row=self.settings_cursor.execute(
+                "SELECT global_gift_code_channel FROM botsettings WHERE id=1").fetchone()
+            global_intake=bool(global_row and global_row[0]==message.channel.id)
+            if not local and not global_intake:
+                if bindings:
+                    self.logger.warning("GiftOps: ignored stale or cross-guild intake channel configuration")
                 return
 
             content = message.content.strip()
             if not content:
                 return
 
-            # Extract potential gift code
             giftcode = None
-            if len(content.split()) == 1:
-                if re.match(r'^[a-zA-Z0-9]+$', content):
-                    giftcode = content
-            else:
-                code_match = re.search(r'Code:\s*(\S+)', content, re.IGNORECASE)
+            if local and re.fullmatch(r"[a-zA-Z0-9]+",content):
+                giftcode=content
+            elif local:
+                code_match=re.search(r"Code:\s*(\S+)",content,re.IGNORECASE)
                 if code_match:
-                    giftcode = code_match.group(1)
-            
+                    giftcode=code_match.group(1)
+            elif global_intake:
+                # Global-only channels require an explicit Code: prefix.
+                code_match=re.fullmatch(r"Code:\s*(\S+)",content,re.IGNORECASE)
+                if code_match:
+                    giftcode=code_match.group(1)
             if giftcode:
-                giftcode = self.clean_gift_code(giftcode)
-            
+                giftcode=self.clean_gift_code(giftcode)
             if not giftcode:
-                # No valid gift code format found, skip silently
                 return
 
             log_timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             self.logger.info(f"{log_timestamp} GiftOps: [on_message] Detected potential code '{giftcode}' in channel {message.channel.id} (Msg ID: {message.id})")
 
             # Add to validation queue
-            await self.add_to_validation_queue(giftcode, "channel", message, message.channel)
+            await self.add_to_validation_queue(giftcode, "global_channel" if global_intake else "channel", message, message.channel)
 
         except Exception as e:
             self.logger.exception(f"GiftOps: UNEXPECTED Error in on_message handler: {str(e)}")
