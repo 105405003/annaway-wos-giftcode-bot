@@ -7,6 +7,7 @@ from pathlib import Path
 from utils.member_management_v2 import MemberStore, RosterError, positive, member_fields
 from utils.gift_redemption_v2 import SUCCESS_STATUSES, normalize_state
 from utils.gift_dashboard import table_exists, classify_member
+from utils import roster_audit
 
 REQUEST_TTL=7*86400
 MAX_PENDING=5
@@ -180,6 +181,7 @@ class PlayerStore:
                     raise RosterError("名單需先完成既有登記／移轉審核。")
                 c.execute("INSERT INTO users(fid,nickname,kid,furnace_lv,alliance) VALUES(?,?,?,?,?)",
                           (r["fid"],r["nickname"],r["kid"],0,str(r["alliance_id"])))
+                roster_audit.record(c,None,self.roster.current_fid(c,r["fid"]),source="player_review",actor=actor,actor_guild=guild)
             # Never silently edits a pre-existing roster, or overwrites another active link.
             c.execute("""INSERT INTO annaway_player_links(fid,guild_id,alliance_id,discord_id,kid,verified,reviewer,active)
                 VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(fid) DO UPDATE SET guild_id=excluded.guild_id,

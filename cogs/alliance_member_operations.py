@@ -32,6 +32,12 @@ class AllianceMemberOperations(commands.Cog):
         except (sqlite3.Error, OSError):
             logging.getLogger(__name__).warning("Phase 14 player portal unavailable; existing roster unchanged")
 
+        try:
+            STORE.ensure_audit()
+            logging.getLogger(__name__).info("Phase 15 roster audit ready")
+        except (sqlite3.Error, OSError):
+            logging.getLogger(__name__).warning("Phase 15 audit unavailable; managed mutations require audit on write")
+
         # 初始化 LoginHandler
         self.login_handler = LoginHandler()
         
@@ -81,6 +87,11 @@ class AllianceMemberOperations(commands.Cog):
     @app_commands.command(name="members", description="成員中心：搜尋、州別、新增與管理")
     async def members_command(self, interaction: discord.Interaction):
         await open_member_hub(interaction)
+
+    @app_commands.command(name="member_history", description="成員異動紀錄：新增、移轉、編輯及移除（管理員）")
+    async def member_history_command(self, interaction: discord.Interaction):
+        from .member_history_hub import open_member_history
+        await open_member_history(interaction)
 
     @app_commands.command(name="player", description="我的玩家中心：登記角色、申請進度與本人禮品碼紀錄")
     async def player_command(self, interaction: discord.Interaction):

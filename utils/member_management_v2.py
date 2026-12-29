@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from utils.gift_redemption_v2 import normalize_state
+from utils import roster_audit
 
 
 class RosterError(ValueError):
@@ -66,6 +67,32 @@ class MemberStore:
         finally:
             conn.close()
 
+    def ensure_audit(self):
+        with self.connect(True) as conn:
+            roster_audit.ensure(conn)
+
+    def audit_history(self, guild, aid, allowed=None, **filters):
+        with self.connect() as conn:
+            alliance=self.check_alliance(conn,guild,aid,allowed)
+            result=roster_audit.page(conn,guild,aid,**filters)
+            return dict(alliance),result
+
+    def fill_missing_states(self,guild,aid,state,*,actor,allowed=None):
+        actor=positive(actor,"操作者")
+        state=positive(state,"州別")
+        with self.connect(True) as conn:
+            self.check_alliance(conn,guild,aid,allowed)
+            rows=conn.execute("SELECT fid,nickname,kid,furnace_lv,alliance FROM users WHERE alliance=?",(str(aid),)).fetchall()
+            changed=0
+            for before in rows:
+                if state_valid(before["kid"]):continue
+                conn.execute("UPDATE users SET kid=? WHERE fid=? AND alliance=?",(state,before["fid"],str(aid)))
+                self.supersede_pending(conn,before["fid"])
+                roster_audit.record(conn,before,self.current_fid(conn,before["fid"]),
+                                    source="state_fill",actor=actor,actor_guild=guild)
+                changed+=1
+            return changed
+
     @staticmethod
     def check_alliance(conn, guild, aid, allowed=None):
         if guild is None or (allowed is not None and aid not in allowed):
@@ -106,7 +133,7 @@ class MemberStore:
         FID-only is an acknowledgment for an existing same-alliance member.
         Never move/update an existing FID from incomplete public input."""
         fid = positive(fid, "FID")
-        positive(actor, "登記者")
+        actor = positive(actor, "登記者")
         state = positive(state, "州別") if state is not None and str(state).strip() else None
         with self.connect(True) as conn:
             self.check_alliance(conn, guild, aid)
@@ -121,6 +148,7 @@ class MemberStore:
                 raise RosterError("請提供實際州別，例如 4534 FID，或 FID | 州別 | 遊戲暱稱。")
             conn.execute("INSERT INTO users (fid,nickname,kid,furnace_lv,alliance) VALUES (?,?,?,?,?)",
                          (fid, f"FID {fid}（待補暱稱）", state, 0, str(aid)))
+            roster_audit.record(conn,None,self.current_fid(conn,fid),source="legacy_registration",actor=actor,actor_guild=guild)
             return "created_placeholder"
 
     def members(self, guild, aid, allowed=None):
@@ -130,15 +158,17 @@ class MemberStore:
                                 "ORDER BY nickname COLLATE NOCASE,fid", (str(aid),)).fetchall()
             return dict(alliance), [dict(r) for r in rows]
 
-    def add(self, guild, aid, fid, name, state, furnace=None, allowed=None):
+    def add(self, guild, aid, fid, name, state, furnace=None, allowed=None, *, actor=None):
         fid = positive(fid, "FID")
         name, state, furnace = member_fields(name, state, furnace)
+        actor=positive(actor,"操作者") if actor is not None else None
         with self.connect(True) as conn:
             self.check_alliance(conn, guild, aid, allowed)
             if conn.execute("SELECT 1 FROM users WHERE fid=?", (fid,)).fetchone():
                 raise RosterError("此 FID 已登記；未變更任何資料。請聯絡管理員確認。")
             conn.execute("INSERT INTO users (fid,nickname,kid,furnace_lv,alliance) VALUES (?,?,?,?,?)",
                          (fid, name, state, furnace or 0, str(aid)))
+            roster_audit.record(conn,None,self.current_fid(conn,fid),source="member_add",actor=actor,actor_guild=guild)
 
 
     @staticmethod
@@ -192,6 +222,7 @@ class MemberStore:
             if current is None:
                 conn.execute("INSERT INTO users (fid,nickname,kid,furnace_lv,alliance) VALUES (?,?,?,?,?)",
                              (fid,name,state,furnace or 0,str(target)))
+                roster_audit.record(conn,None,self.current_fid(conn,fid),source="registration",actor=actor,actor_guild=guild)
                 return "created"
             source = self.current_binding(conn, current["alliance"])
             if not source or not source["discord_server_id"]:
@@ -201,6 +232,7 @@ class MemberStore:
                 self.update_registration(conn, fid, target, name, state, furnace)
                 conn.execute("UPDATE member_move_requests SET status='superseded',resolved_by=?,resolved_at=CURRENT_TIMESTAMP "
                              "WHERE fid=? AND status='pending'", (actor,fid))
+                roster_audit.record(conn,current,self.current_fid(conn,fid),source="registration",actor=actor,actor_guild=guild)
                 return "updated" if source_aid == target else "moved"
             if conn.execute("SELECT 1 FROM member_move_requests WHERE fid=? AND status='pending'",(fid,)).fetchone():
                 return "already_pending"
@@ -261,6 +293,8 @@ class MemberStore:
             if now["source_by"] and now["target_by"]:
                 self.update_registration(conn,r["fid"],r["target_aid"],r["nickname"],r["kid"],r["furnace"])
                 conn.execute("UPDATE member_move_requests SET status='approved',resolved_by=?,resolved_at=CURRENT_TIMESTAMP WHERE id=?",(actor,request_id))
+                actors={(r["source_guild"],r["source_aid"]):now["source_by"],(r["target_guild"],r["target_aid"]):now["target_by"]}
+                roster_audit.record(conn,current,self.current_fid(conn,r["fid"]),source="move_review",side_actors=actors)
                 return "approved"
             return "waiting"
 
@@ -277,38 +311,48 @@ class MemberStore:
             raise RosterError("成員已變更或離開此聯盟，請重新整理。")
         return row
 
-    def edit(self, guild, aid, fid, name, state, furnace=None, allowed=None, expected=None):
+    def edit(self, guild, aid, fid, name, state, furnace=None, allowed=None, expected=None, *, actor=None):
         fid = positive(fid, "FID")
         name, state, furnace = member_fields(name, state, furnace)
         with self.connect(True) as conn:
             self.check_alliance(conn, guild, aid, allowed)
             current = self.check_member(conn, aid, fid)
+            before = self.current_fid(conn,fid)
             if expected is not None and dict(current) != expected:
                 raise RosterError("資料已被其他操作更新，請重新整理後再修改。")
             conn.execute("UPDATE users SET nickname=?,kid=?,furnace_lv=COALESCE(?,furnace_lv) WHERE fid=? AND alliance=?",
                          (name, state, furnace, fid, str(aid)))
             self.supersede_pending(conn,fid)
+            roster_audit.record(conn,before,self.current_fid(conn,fid),source="member_edit",actor=positive(actor,"操作者") if actor is not None else None,actor_guild=guild)
 
-    def transfer(self, guild, source, target, fid, allowed=None):
+    def transfer(self, guild, source, target, fid, allowed=None, *, actor=None, expected=None):
         fid = positive(fid, "FID")
         if source == target:
             raise RosterError("請選擇其他聯盟。")
         with self.connect(True) as conn:
             self.check_alliance(conn, guild, source, allowed)
             self.check_alliance(conn, guild, target, allowed)
-            self.check_member(conn, source, fid)
+            current=self.check_member(conn, source, fid)
+            if expected is not None and dict(current)!=expected:
+                raise RosterError("資料已被其他操作更新，請重新整理後再移轉。")
+            before=self.current_fid(conn,fid)
             conn.execute("UPDATE users SET alliance=? WHERE fid=? AND alliance=?", (str(target), fid, str(source)))
             self.supersede_pending(conn,fid)
+            roster_audit.record(conn,before,self.current_fid(conn,fid),source="member_transfer",actor=positive(actor,"操作者") if actor is not None else None,actor_guild=guild)
 
-    def remove(self, guild, aid, fid, confirmation, allowed=None):
+    def remove(self, guild, aid, fid, confirmation, allowed=None, *, actor=None, expected=None):
         fid = positive(fid, "FID")
         if str(confirmation).strip() != str(fid):
             raise RosterError("確認 FID 不符，沒有移除任何成員。")
         with self.connect(True) as conn:
             self.check_alliance(conn, guild, aid, allowed)
-            self.check_member(conn, aid, fid)
+            current=self.check_member(conn, aid, fid)
+            if expected is not None and dict(current)!=expected:
+                raise RosterError("資料已被其他操作更新，請重新整理後再移除。")
+            before=self.current_fid(conn,fid)
             conn.execute("DELETE FROM users WHERE fid=? AND alliance=?", (fid, str(aid)))
             self.supersede_pending(conn,fid)
+            roster_audit.record(conn,before,None,source="member_remove",actor=positive(actor,"操作者") if actor is not None else None,actor_guild=guild)
 
 
 def filtered_members(rows, query="", missing=False):

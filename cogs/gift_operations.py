@@ -4191,8 +4191,8 @@ class StateFillModal(discord.ui.Modal, title="填補缺失州別"):
             await interaction.response.send_message("找不到此伺服器的指定聯盟，未變更任何資料。", ephemeral=True)
             return
         try:
-            with closing(sqlite3.connect("db/users.sqlite", timeout=10)) as db:
-                changed = fill_missing_member_states(db, aid, state)
+            from utils.member_management_v2 import MemberStore
+            changed = MemberStore().fill_missing_states(interaction.guild_id, int(aid), state, actor=interaction.user.id)
             self.cog.logger.info("GiftOps: guild %s alliance %s filled %s unknown states with %s", interaction.guild_id, aid, changed, state)
             await interaction.response.send_message(
                 f"已填補 **{row[0]}** 的 {changed} 名缺失州別成員為 {state}。既有有效州別保持不變；未自動觸發兌換。",

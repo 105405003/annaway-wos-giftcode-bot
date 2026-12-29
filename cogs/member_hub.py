@@ -101,6 +101,7 @@ class HubSession:
                 view.button("下一頁", "anext", row=1, disabled=self.alliance_page + 1 == pages)
                 embed.set_footer(text=f"聯盟 {len(alliances)} 個 · {self.alliance_page + 1}/{pages} 頁")
             view.button(f"審核中心 ({pending_count})", "requests", row=3, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
+            view.button("異動紀錄","history",row=3)
         else:
             alliance, rows = STORE.members(self.guild, self.aid, allowed)
             missing = sum(not state_valid(r["kid"]) for r in rows)
@@ -142,6 +143,7 @@ class HubSession:
             view.button("新增／登記", "add", row=0, style=discord.ButtonStyle.success)
             view.button(f"審核中心 ({pending_count})", "requests", row=0, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
             view.button("切換聯盟", "switch", row=0, disabled=len(alliances) < 2)
+            view.button("異動紀錄","history",row=0)
             view.button("搜尋", "search", row=1)
             view.button("全部成員" if self.missing else f"待補州別 ({missing})", "filter", row=1,
                         style=discord.ButtonStyle.primary if self.missing else discord.ButtonStyle.secondary)
@@ -239,6 +241,10 @@ class HubView(discord.ui.View):
                 s.selected = None
             elif action == "clear":
                 s.missing, s.query, s.page, s.selected = False, "", 0, None
+            elif action == "history":
+                from .member_history_hub import open_member_history
+                await open_member_history(interaction,s.aid)
+                return
             elif action == "requests":
                 await RequestView(s).show(interaction)
                 return
@@ -292,10 +298,10 @@ class HubModal(discord.ui.Modal):
                 s.query, s.missing = "", False
                 status = registration_notice(outcome)
             elif self.action == "edit":
-                STORE.edit(s.guild, self.aid, self.member["fid"], self.name.value, self.state.value, self.furnace.value, allowed, expected=self.member)
+                STORE.edit(s.guild, self.aid, self.member["fid"], self.name.value, self.state.value, self.furnace.value, allowed, expected=self.member, actor=interaction.user.id)
                 status = "✅ 成員資料已更新。"
             else:
-                STORE.remove(s.guild, self.aid, self.member["fid"], self.confirm.value, allowed)
+                STORE.remove(s.guild, self.aid, self.member["fid"], self.confirm.value, allowed, actor=interaction.user.id, expected=self.member)
                 s.selected = None
                 status = "✅ 已從聯盟名單移除；兌換歷史保留。"
             await s.show(interaction, status)
@@ -411,7 +417,7 @@ class TransferView(HubView):
             if action == "cancel":
                 await self.session.show(interaction)
             elif action == "confirm":
-                STORE.transfer(self.session.guild, self.source, self.target, self.member["fid"], allowed)
+                STORE.transfer(self.session.guild, self.source, self.target, self.member["fid"], allowed, actor=interaction.user.id, expected=self.member)
                 self.session.selected = None
                 await self.session.show(interaction, "✅ 成員已轉移。")
             else:
