@@ -60,3 +60,6 @@ Thumbs.db
 test_discord_members.zip
 diagnostic_package_manager.zip
 pack_output.txt
+# Phase 5 worker lock (runtime only)
+db/*.annaway-worker.lock
+
