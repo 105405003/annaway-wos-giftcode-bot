@@ -146,6 +146,8 @@ class GiftSession:
                 embed.set_footer(text=f"最後紀錄（台灣）：{local_time(result['last'])}｜目前名單統計，非即時遊戲狀態")
             else:
                 embed.add_field(name="禮品碼",value="尚無禮品碼。可新增一個共用碼進行驗證。",inline=False)
+        if self.aid is not None:
+            view.button("系統健康","health",4)
         view.button("重新整理","refresh",4)
         view.button("返回設定","back",4)
         if status:
@@ -189,7 +191,8 @@ class GiftSession:
         is_admin=full_admin(interaction)
         view.button("停用自動兌換" if result["auto"] else "啟用自動兌換","disable" if result["auto"] else "enable",0,
                     disabled=not is_admin,style=discord.ButtonStyle.danger if result["auto"] else discord.ButtonStyle.success)
-        view.button("進階頻道／診斷","advanced",1,disabled=not is_admin)
+        view.button("頻道與健康診斷","health",1)
+        view.button("進階舊設定","advanced",1,disabled=not is_admin)
         view.button("返回中心","home",1)
         await respond(interaction,embed,view)
 
@@ -268,6 +271,10 @@ class GiftView(discord.ui.View):
                     valid=[r["code"] for r in STORE.codes() if r["validation"]=="validated"]
                     if s.code not in valid:
                         s.code=valid[0] if valid else None
+            elif action=="health":
+                from .health_hub import open_health_hub
+                await open_health_hub(s.cog,interaction,s.aid,s.code,s.state_filter)
+                return
             elif action=="add":
                 await interaction.response.send_modal(AddCodeModal(s))
                 return

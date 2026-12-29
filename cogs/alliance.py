@@ -189,7 +189,7 @@ class Alliance(commands.Cog):
             embed = discord.Embed(
                 title="Annaway｜" + _("settings_menu", "SETTINGS"),
                 description=f"{_('your_permission_level', 'LABEL').format(level=level_name)}\n"
-                            "快速入口：/members",
+                            "快速入口：/members · /gifts · /health",
                 color=0x416C87
             )
 
@@ -223,6 +223,12 @@ class Alliance(commands.Cog):
                     "custom_id": "gift_code_operations"
                 })
             
+            if permission_manager.has_permission(member, "gift_code_management"):
+                buttons_to_add.append({
+                    "label":"系統健康", "emoji":"🩺",
+                    "style":discord.ButtonStyle.secondary,"custom_id":"system_health"
+                })
+
             # 聯盟歷史對所有管理員開放
             buttons_to_add.append({
                 "label": _("alliance_history", "BUTTON"),
@@ -249,7 +255,7 @@ class Alliance(commands.Cog):
                 })
             
             # Two buttons per row for easier mobile tapping.
-            buttons_to_add.sort(key=lambda b: {"member_operations":0,"gift_code_operations":1,"alliance_operations":2,"alliance_history":3,"other_features":4,"permission_management":5}.get(b["custom_id"], 9))
+            buttons_to_add.sort(key=lambda b: {"member_operations":0,"gift_code_operations":1,"system_health":2,"alliance_operations":3,"alliance_history":4,"other_features":5,"permission_management":6}.get(b["custom_id"], 9))
             for idx, btn_data in enumerate(buttons_to_add):
                 row = idx // 2
                 view.add_item(discord.ui.Button(
@@ -357,7 +363,7 @@ class Alliance(commands.Cog):
             
             # 將禮品碼加入驗證佇列
             # 使用 'global' 作為來源標記
-            await gift_cog.add_to_validation_queue(
+            queued=await gift_cog.add_to_validation_queue(
                 giftcode=code,
                 source='global_channel',
                 message=message,
@@ -367,6 +373,8 @@ class Alliance(commands.Cog):
                 interaction=None
             )
             
+            if not queued:
+                return
             print(f"[全域監聽器] 禮品碼 {code} 已加入驗證佇列")
             
             # 發送確認訊息
@@ -399,7 +407,7 @@ class Alliance(commands.Cog):
         if interaction.type == discord.InteractionType.component:
             custom_id = interaction.data.get("custom_id")
             # New roster components own their responses; do not pre-defer them.
-            if (custom_id or "").startswith("annaway_member:"):
+            if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:")):
                 return
             
             # 計算 is_global_admin（僅用於按鈕 disabled 狀態）
@@ -421,6 +429,7 @@ class Alliance(commands.Cog):
                 "member_operations",
                 "bot_operations",
                 "gift_code_operations",
+                "system_health",
                 "alliance_history",
                 "other_features",
                 "check_alliance",
@@ -521,6 +530,14 @@ class Alliance(commands.Cog):
 
                 elif custom_id == "member_operations":
                     await self.bot.get_cog("AllianceMemberOperations").handle_member_operations(interaction)
+
+                elif custom_id == "system_health":
+                    from .health_hub import open_health_hub
+                    cog=self.bot.get_cog("GiftOperations")
+                    if cog is None:
+                        await interaction.followup.send("禮品碼模組未載入，請檢查服務啟動狀態。",ephemeral=True)
+                    else:
+                        await open_health_hub(cog,interaction)
 
                 elif custom_id == "gift_code_operations":
                     try:

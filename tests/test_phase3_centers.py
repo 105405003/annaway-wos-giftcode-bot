@@ -2,6 +2,7 @@
 import asyncio
 import ast
 import logging
+import time
 from datetime import datetime
 import importlib.util
 import sqlite3
@@ -202,7 +203,7 @@ class QueueTests(DashboardFixture,unittest.IsolatedAsyncioTestCase):
         self.hub=load_hub()
         tree=ast.parse((ROOT/"cogs/gift_operations.py").read_text())
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="GiftOperations")
-        ns={"__package__":"cogs","sqlite3":sqlite3,"asyncio":asyncio,"datetime":datetime}
+        ns={"__package__":"cogs","sqlite3":sqlite3,"asyncio":asyncio,"datetime":datetime,"time":time}
         for n in cls.body:
             if getattr(n,"name",None) in {"_process_queue_item","add_to_validation_queue"}:
                 exec(compile(ast.Module(body=[n],type_ignores=[]),"gift_operations.py","exec"),ns)

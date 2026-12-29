@@ -150,6 +150,7 @@ class GiftOperations(commands.Cog):
         self.validation_queue = deque()
         self.validation_in_progress = False
         self.active_queue_item = None
+        self.health_started_monotonic = time.monotonic()
         self.validation_queue_lock = asyncio.Lock()
         self.validation_queue_task = None
         self._last_retry_check_date = None  # 追蹤上次重試檢查日期
@@ -190,6 +191,17 @@ class GiftOperations(commands.Cog):
     async def add_to_validation_queue(self, giftcode, source, message=None, channel=None, operation_type='automatic', alliance_id=None, interaction=None, *, target_mode=None, target_fids=None, expected_guild=None):
         """Add a gift code to the validation queue for processing."""
         async with self.validation_queue_lock:
+            if alliance_id is not None:
+                binding=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(alliance_id,)).fetchone()
+                if not binding or not binding[0]:
+                    return False
+                if interaction is not None:
+                    requesting_guild=getattr(interaction,"guild_id",None)
+                    if requesting_guild!=binding[0]:
+                        return False
+                if expected_guild is not None and expected_guild!=binding[0]:
+                    return False
+                expected_guild=binding[0]
             existing = list(self.validation_queue) + ([self.active_queue_item] if self.active_queue_item else [])
             if operation_type == "automatic" and any(q.get("operation_type")=="automatic" and q.get("giftcode")==giftcode for q in existing):
                 return False
@@ -203,6 +215,7 @@ class GiftOperations(commands.Cog):
                 'message': message,
                 'channel': channel,
                 'timestamp': datetime.now(),
+                'queued_monotonic': time.monotonic(),
                 'status': 'queued',
                 'operation_type': operation_type,
                 'alliance_id': alliance_id,
@@ -212,6 +225,8 @@ class GiftOperations(commands.Cog):
                 'expected_guild': expected_guild
             }
             self.validation_queue.append(queue_item)
+            from utils.health_monitor import event_for_job
+            event_for_job(self,queue_item,"queued","queued")
             self.logger.info(f"Added gift code '{giftcode}' to validation queue (source: {source}, type: {operation_type}, queue length: {len(self.validation_queue)})")
             
             # Start queue processing if not already running
@@ -233,10 +248,17 @@ class GiftOperations(commands.Cog):
                 queue_item = self.validation_queue.popleft()
                 self.validation_in_progress = True
                 self.active_queue_item = queue_item
-                
+                queue_item["started_monotonic"] = time.monotonic()
+            from utils.health_monitor import event_for_job
+            event_for_job(self,queue_item,"started","started")
             try:
-                await self._process_queue_item(queue_item)
+                result=await self._process_queue_item(queue_item)
+                event_for_job(self,queue_item,"finished",result or "handler_returned")
+            except asyncio.CancelledError:
+                event_for_job(self,queue_item,"cancelled","cancelled")
+                raise
             except Exception as e:
+                event_for_job(self,queue_item,"error","handler_error")
                 self.logger.exception(f"Error processing queue item {queue_item['giftcode']}: {e}")
             finally:
                 self.validation_in_progress = False
@@ -279,7 +301,7 @@ class GiftOperations(commands.Cog):
                 else:
                     auto=self.cursor.execute("SELECT status FROM giftcodecontrol WHERE alliance_id=?",(alliance_id,)).fetchone()
                     if not auto or auto[0]!=1:
-                        return
+                        return "auto_disabled"
                 mode=queue_item.get("target_mode")
                 if mode not in {"new","retry","recover"}:
                     raise RosterError("不支援的兌換類型")
@@ -287,10 +309,15 @@ class GiftOperations(commands.Cog):
                 confirmed=set(queue_item.get("target_fids") or ())
                 fids=current_fids & confirmed
                 if fids:
-                    await self.use_giftcode_for_alliance(alliance_id,giftcode,target_mode=mode,target_fids=fids,expected_guild=guild_id)
-            except (RosterError,sqlite3.Error):
+                    completed=await self.use_giftcode_for_alliance(alliance_id,giftcode,target_mode=mode,target_fids=fids,expected_guild=guild_id)
+                    return "complete" if completed else "incomplete"
+                return "no_eligible"
+            except RosterError:
                 self.logger.warning("GiftOps: scoped job cancelled because permission, roster or code changed")
-            return
+                return "scope_changed"
+            except sqlite3.Error:
+                self.logger.warning("GiftOps: scoped job database unavailable")
+                return "database_unavailable"
 
         # Handle redemption
         if operation_type == 'redemption':
@@ -300,11 +327,15 @@ class GiftOperations(commands.Cog):
                     self.alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
                     alliance_result = self.alliance_cursor.fetchone()
                     alliance_name = alliance_result[0] if alliance_result else f"Alliance {alliance_id}"
+                    if queue_item.get("expected_guild") is not None:
+                        binding=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(alliance_id,)).fetchone()
+                        if not binding or binding[0]!=queue_item["expected_guild"]:
+                            return "scope_changed"
                     if interaction:
                         binding = self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
                         if not binding or str(binding[0]) != str(interaction.guild_id):
                             self.logger.warning("GiftOps: rejected cross-guild queued redemption")
-                            return
+                            return "scope_changed"
                     
                     # Send starting message only if interaction exists
                     progress_message = None
@@ -333,9 +364,11 @@ class GiftOperations(commands.Cog):
                         auto=self.cursor.execute("SELECT status FROM giftcodecontrol WHERE alliance_id=?",(alliance_id,)).fetchone()
                         if binding and binding[0] and auto and auto[0]==1:
                             fids=GiftDashboardStore().eligible(binding[0],alliance_id,giftcode,"recover")
-                            completed=await self.use_giftcode_for_alliance(alliance_id,giftcode,target_mode="recover",target_fids=fids,expected_guild=binding[0]) if fids else True
+                            if not fids:
+                                return "no_eligible"
+                            completed=await self.use_giftcode_for_alliance(alliance_id,giftcode,target_mode="recover",target_fids=fids,expected_guild=binding[0])
                         else:
-                            completed=False
+                            return "auto_disabled" if binding and binding[0] else "scope_changed"
                     else:
                         completed = await self.use_giftcode_for_alliance(alliance_id, giftcode) if allowed else False
                     
@@ -351,6 +384,7 @@ class GiftOperations(commands.Cog):
                             await progress_message.edit(embed=complete_embed)
                         except: # If edit fails, just skip it
                             pass
+                    return "complete" if completed else "incomplete"
                 except Exception as e:
                     self.logger.exception(f"Error in manual redemption for alliance {alliance_id}: {e}")
                     if interaction:
@@ -366,7 +400,8 @@ class GiftOperations(commands.Cog):
                                 await interaction.followup.send(embed=error_embed, ephemeral=True)
                         else:
                             await interaction.followup.send(embed=error_embed, ephemeral=True)
-            return
+                    return "handler_error"
+            return "no_eligible"
         
         # Check if code already exists
         self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,))
@@ -383,7 +418,8 @@ class GiftOperations(commands.Cog):
             self.logger.info(f"[_process_queue_item] Triggering auto-use for existing code '{giftcode}'")
             if existing[0] == 'validated':
                 await self._process_auto_use(giftcode)
-            return
+                return "known_valid"
+            return "existing_invalid" if existing[0]=="invalid" else "existing_pending"
         
         # Show processing message if from channel
         processing_message = None
@@ -414,6 +450,7 @@ class GiftOperations(commands.Cog):
             self.conn.commit()
         elif is_valid:
             await self._process_auto_use(giftcode)
+        return "pending" if is_valid is None else "validated" if is_valid else "invalid"
     
     async def _send_existing_code_response(self, message, giftcode, channel):
         """Send response for existing gift code."""
@@ -635,6 +672,10 @@ class GiftOperations(commands.Cog):
             self.cursor.execute("SELECT alliance_id FROM giftcode_channel WHERE channel_id = ?", (message.channel.id,))
             channel_info = self.cursor.fetchone()
             if not channel_info:
+                return
+            binding=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(channel_info[0],)).fetchone()
+            if not binding or binding[0]!=message.guild.id:
+                self.logger.warning("GiftOps: ignored stale or cross-guild intake channel configuration")
                 return
 
             content = message.content.strip()
@@ -1982,6 +2023,11 @@ class GiftOperations(commands.Cog):
     async def gifts_command(self, interaction: discord.Interaction):
         await self.show_gift_menu(interaction)
 
+    @app_commands.command(name="health", description="系統健康中心：州別、近期結果、佇列及頻道診斷")
+    async def health_command(self, interaction: discord.Interaction):
+        from .health_hub import open_health_hub
+        await open_health_hub(self,interaction)
+
     async def test_gift_code(self, interaction: discord.Interaction):
         """測試禮品碼功能"""
         modal = TestGiftCodeModal()
@@ -3310,27 +3356,16 @@ class GiftOperations(commands.Cog):
                 return False
             # Channel availability must never control reward eligibility. Strictly
             # validate ownership of every possible progress channel before posting.
-            candidate_ids = []
+            from utils.health_monitor import resolve_progress_channel
+            global_id=None
             try:
                 with closing(sqlite3.connect("file:db/settings.sqlite?mode=ro", uri=True)) as settings:
-                    r = settings.execute("SELECT global_gift_code_channel FROM botsettings WHERE id = 1").fetchone()
-                    if r and r[0]:
-                        candidate_ids.append(r[0])
+                    r=settings.execute("SELECT global_gift_code_channel FROM botsettings WHERE id=1").fetchone()
+                    global_id=r[0] if r else None
             except sqlite3.Error:
                 self.logger.warning("GiftOps: global progress-channel setting unavailable")
-            r = self.alliance_cursor.execute(
-                "SELECT channel_id FROM alliancesettings WHERE alliance_id = ?", (alliance_id,)
-            ).fetchone()
-            if r and r[0]:
-                candidate_ids.append(r[0])
-            for cid in candidate_ids:
-                try:
-                    candidate = self.bot.get_channel(int(cid))
-                    if candidate and getattr(getattr(candidate, "guild", None), "id", None) == guild_id:
-                        channel = candidate
-                        break
-                except (TypeError, ValueError):
-                    continue
+            r=self.alliance_cursor.execute("SELECT channel_id FROM alliancesettings WHERE alliance_id=?",(alliance_id,)).fetchone()
+            channel=resolve_progress_channel(self.bot,guild_id,r[0] if r else None,global_id)
             if not channel:
                 self.logger.warning("GiftOps: alliance %s has no reachable same-guild progress channel; continuing", alliance_id)
             code_row = self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,)).fetchone()

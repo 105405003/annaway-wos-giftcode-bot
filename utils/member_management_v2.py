@@ -50,7 +50,7 @@ class MemberStore:
 
     @contextmanager
     def connect(self, write=False):
-        conn = sqlite3.connect(self.users.as_uri() + "?mode=rw", uri=True, timeout=2)
+        conn = sqlite3.connect(self.users.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=2)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("ATTACH DATABASE ? AS roster_alliances", (self.alliances.as_uri() + "?mode=ro",))
