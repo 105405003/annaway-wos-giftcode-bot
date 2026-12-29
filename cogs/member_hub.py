@@ -9,6 +9,7 @@ import discord
 
 from utils.member_management_v2 import MemberStore, RosterError, filtered_members, page_slice, state_valid
 from utils.permissions import has_annaway_role, has_admin_role
+from utils.player_portal import PlayerStore
 
 log = logging.getLogger(__name__)
 PREFIX = "annaway_member:"
@@ -87,6 +88,10 @@ class HubSession:
             self.aid = alliances[0]["alliance_id"]
         view = HubView(self)
         pending_count = len(STORE.pending_requests(self.guild, allowed))
+        try:
+            pending_count += len(PlayerStore(roster=STORE).review_rows(self.guild,allowed))
+        except sqlite3.Error:
+            pass # Existing move-review hub stays available if player metadata cannot be read.
         if self.aid is None:
             embed = discord.Embed(title="成員中心", description="選擇要管理的聯盟。" if alliances else "此伺服器沒有你可管理的聯盟。請先建立聯盟或向管理員確認權限。", color=COLOR)
             page, self.alliance_page, pages = page_slice(alliances, self.alliance_page, 25)
@@ -95,7 +100,7 @@ class HubSession:
                 view.button("上一頁", "aprev", row=1, disabled=self.alliance_page == 0)
                 view.button("下一頁", "anext", row=1, disabled=self.alliance_page + 1 == pages)
                 embed.set_footer(text=f"聯盟 {len(alliances)} 個 · {self.alliance_page + 1}/{pages} 頁")
-            view.button(f"登記審核 ({pending_count})", "requests", row=3, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
+            view.button(f"審核中心 ({pending_count})", "requests", row=3, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
         else:
             alliance, rows = STORE.members(self.guild, self.aid, allowed)
             missing = sum(not state_valid(r["kid"]) for r in rows)
@@ -135,7 +140,7 @@ class HubSession:
             # Global actions first; filters precede the member selector;
             # selection-dependent operations are visually separate.
             view.button("新增／登記", "add", row=0, style=discord.ButtonStyle.success)
-            view.button(f"登記審核 ({pending_count})", "requests", row=0, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
+            view.button(f"審核中心 ({pending_count})", "requests", row=0, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
             view.button("切換聯盟", "switch", row=0, disabled=len(alliances) < 2)
             view.button("搜尋", "search", row=1)
             view.button("全部成員" if self.missing else f"待補州別 ({missing})", "filter", row=1,
@@ -336,6 +341,12 @@ class RequestView(HubView):
         self.button("上一頁","rp",row=2,disabled=self.page==0)
         self.button("下一頁","rn",row=2,disabled=self.page+1==pages)
         self.button("返回成員中心","return",row=2)
+        try:
+            player_count=len(PlayerStore(roster=STORE).review_rows(self.session.guild,allowed))
+        except sqlite3.Error:
+            player_count=0
+        self.button(f"玩家身分審核 ({player_count})","player_review",row=3,
+                    style=discord.ButtonStyle.primary if player_count else discord.ButtonStyle.secondary)
         await interaction.response.edit_message(embed=embed,view=self,allowed_mentions=discord.AllowedMentions.none())
 
     async def action(self, interaction, action, value=None):
@@ -344,6 +355,10 @@ class RequestView(HubView):
             status=None
             if action == "return":
                 await self.session.show(interaction)
+                return
+            if action == "player_review":
+                from .player_hub import open_player_hub
+                await open_player_hub(interaction,admin=True)
                 return
             if action == "request":
                 self.selected=int(value)

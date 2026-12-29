@@ -3,11 +3,13 @@ from discord.ext import commands
 from discord import app_commands
 import sqlite3
 import asyncio
+import logging
 from i18n_manager import i18n, _
 from utils.permissions import requires_annaway_role, requires_annaway_role_button
 from .login_handler import LoginHandler
 from .member_hub import open_member_hub, notice, STORE, permission_scope, registration_notice
 from utils.member_management_v2 import RosterError
+from utils.player_portal import PlayerStore
 
 class AllianceMemberOperations(commands.Cog):
     def __init__(self, bot):
@@ -23,6 +25,13 @@ class AllianceMemberOperations(commands.Cog):
         self.conn_settings = sqlite3.connect('db/settings.sqlite')
         self.c_settings = self.conn_settings.cursor()
         
+        # Additive identity metadata only; existing member commands remain usable if unavailable.
+        try:
+            PlayerStore().ensure()
+            logging.getLogger(__name__).info("Phase 14 player portal ready")
+        except (sqlite3.Error, OSError):
+            logging.getLogger(__name__).warning("Phase 14 player portal unavailable; existing roster unchanged")
+
         # 初始化 LoginHandler
         self.login_handler = LoginHandler()
         
@@ -72,6 +81,16 @@ class AllianceMemberOperations(commands.Cog):
     @app_commands.command(name="members", description="成員中心：搜尋、州別、新增與管理")
     async def members_command(self, interaction: discord.Interaction):
         await open_member_hub(interaction)
+
+    @app_commands.command(name="player", description="我的玩家中心：登記角色、申請進度與本人禮品碼紀錄")
+    async def player_command(self, interaction: discord.Interaction):
+        from .player_hub import open_player_hub
+        await open_player_hub(interaction)
+
+    @app_commands.command(name="player_review", description="玩家身分審核與綁定管理（管理員）")
+    async def player_review_command(self, interaction: discord.Interaction):
+        from .player_hub import open_player_hub
+        await open_player_hub(interaction, admin=True)
 
     async def get_admin_alliances(self, user_id: int, guild_id: int):
         """Legacy callers use the same guild-scoped roster policy."""
