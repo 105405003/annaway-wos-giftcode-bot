@@ -31,29 +31,19 @@ class SupportOperations(commands.Cog):
 
     async def show_support_info(self, interaction: discord.Interaction):
         support_embed = discord.Embed(
-            title=f"🤖 {_('bot_support_information', 'SUPPORT_OPS')}",
+            title="Annaway｜使用支援",
             description=(
-                f"{_('support_description', 'SUPPORT_OPS')} [Discord](https://discord.gg/apYByj6K2m)\n\n"
-                f"**{_('additional_resources', 'SUPPORT_OPS')}**\n"
-                f"**{_('github_repository', 'SUPPORT_OPS')}** [Whiteout Project](https://github.com/whiteout-project/bot)\n"
-                f"**{_('issues_bug_reports', 'SUPPORT_OPS')}** [GitHub Issues](https://github.com/whiteout-project/bot/issues)\n\n"
-                f"{_('bot_description', 'SUPPORT_OPS')}\n\n"
-                f"{_('technical_support', 'SUPPORT_OPS')}"
+                "有操作或兌換問題，請聯絡此機器人的管理員。\n"
+                "回報時請提供操作名稱、發生時間及錯誤訊息；勿提供 Bot Token 或其他憑證。\n\n"
+                "**管理工具**\n"
+                "・`/gifts`：禮品碼總覽、成員診斷與持久化任務\n"
+                "・`/members`：聯盟成員管理\n"
+                "・`/settings`：聯盟與機器人設定\n\n"
+                "[Annaway 專案及說明](https://github.com/105405003/annaway-wos-giftcode-bot)"
             ),
             color=discord.Color.blue()
         )
-        
-        try:
-            await interaction.response.send_message(embed=support_embed, ephemeral=True)
-            try:
-                await interaction.user.send(embed=support_embed)
-            except discord.Forbidden:
-                await interaction.followup.send(
-                    _("could_not_send_dm", "ERRORS"),
-                    ephemeral=True
-                )
-        except Exception as e:
-            print(f"Error sending support info: {e}")
+        await interaction.response.send_message(embed=support_embed, ephemeral=True)
 
 class SupportView(discord.ui.View):
     def __init__(self, cog):
@@ -77,35 +67,19 @@ class SupportView(discord.ui.View):
     )
     async def about_project_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         about_embed = discord.Embed(
-            title=f"ℹ️ {_('about_whiteout_project', 'SUPPORT_OPS')}",
+            title="關於 Annaway WOS Redeemer",
             description=(
-                f"**{_('open_source_bot', 'SUPPORT_OPS')}**\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"{_('open_source_description', 'SUPPORT_OPS')}\n"
-                f"{_('separator', 'SUPPORT_OPS')}\n\n"
-                f"**{_('features', 'SUPPORT_OPS')}**\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"{_('feature_list', 'SUPPORT_OPS')}\n\n"
-                f"**{_('contributing', 'SUPPORT_OPS')}**\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"{_('contributing_description', 'SUPPORT_OPS')}"
+                "Annaway Studio 維護的自訂版本。\n\n"
+                "・多伺服器與多聯盟管理\n"
+                "・禮品碼自動兌換、持久化佇列及防重複處理\n"
+                "・共用頻道智慧通知及系統監控\n\n"
+                "[專案文件](https://github.com/105405003/annaway-wos-giftcode-bot) · "
+                "[授權](https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development/LICENSE) · "
+                "[第三方聲明](https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development/ANNAWAY_NOTICE.md)"
             ),
             color=discord.Color.green()
         )
-
-        about_embed.set_footer(text=f"{_('made_with_love', 'SUPPORT_OPS')}")
-        
-        try:
-            await interaction.response.send_message(embed=about_embed, ephemeral=True)
-            try:
-                await interaction.user.send(embed=about_embed)
-            except discord.Forbidden:
-                await interaction.followup.send(
-                    _("could_not_send_dm", "ERRORS"),
-                    ephemeral=True
-                )
-        except Exception as e:
-            print(f"Error sending project info: {e}")
+        await interaction.response.send_message(embed=about_embed, ephemeral=True)
 
     @discord.ui.button(
         label=_("main_menu", "GENERAL"),
@@ -121,7 +95,7 @@ class SupportView(discord.ui.View):
                 await alliance_cog._show_settings_menu(interaction, from_button=True)
             else:
                 embed = discord.Embed(
-                    title="🏠 Warner of Sins - 主選單",
+                    title="Annaway｜主選單",
                     description="請使用 `/settings` 指令進入主選單",
                     color=discord.Color.blue()
                 )
@@ -129,7 +103,7 @@ class SupportView(discord.ui.View):
         except Exception as e:
             print(f"Error in support main_menu_button: {e}")
             embed = discord.Embed(
-                title="🏠 Warner of Sins - 主選單",
+                title="Annaway｜主選單",
                 description="請使用 `/settings` 指令進入主選單",
                 color=discord.Color.blue()
             )

@@ -46,8 +46,8 @@ def print_startup_banner(version: Optional[str] = None):
     
     # 顯示關鍵資訊
     print("\n📋 Bot Information:")
-    print("  • Original Project: Reloisback/Whiteout-Survival-Discord-Bot")
-    print("  • Customized by: Annaway Studio")
+    print("  • Maintained by: Annaway Studio")
+    print("  • License and third-party notices: see project documents")
     print("  • Features: Multi-Guild Support + Role-Based Permissions")
     print("\n🔐 Required Roles:")
     print("  • Annaway_Admin  - Full administrative access")
