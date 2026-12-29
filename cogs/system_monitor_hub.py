@@ -99,6 +99,17 @@ class MonitorSession:
         elif self.tab=="sources":
             ok=sum(r["status"]=="ok" for r in sources)
             embed.add_field(name="本伺服器可見收碼來源",value=f"權限可確認 {ok}/{len(sources)}｜沒有本地來源仍可使用共用碼庫。\n尚無收碼紀錄不代表來源失效。",inline=False)
+            distribution=data.get("distribution")
+            if distribution is None:
+                value="尚未建立紀錄或資料不可用。"
+            else:
+                value=(f"近期確認 {distribution['confirmed']}｜暫緩 {distribution['waiting']}｜保留待核對 {distribution['uncertain']}"
+                       "\n僅對外分享碼庫，非遊戲兌換。")
+                if distribution["pause"]:
+                    value+=f"\n對外分享暫緩至 {stamp(distribution['pause'])}（台灣時間）"
+                elif distribution["next"]:
+                    value+=f"\n最早可再確認 {stamp(distribution['next'])}（非預定執行時間）"
+            embed.add_field(name="共用碼庫｜對外同步",value=value,inline=False)
             page,self.page,pages=page_slice(sources,self.page,6)
             for r in page:
                 activity=r["activity"]

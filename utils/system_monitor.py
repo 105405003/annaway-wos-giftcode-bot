@@ -9,6 +9,7 @@ from utils.ops_dashboard import OpsDashboardStore
 from utils.health_monitor import db_uri
 from utils.member_management_v2 import RosterError
 from utils.gift_redemption_v2 import normalize_state
+from utils.distribution_backoff import summary as distribution_summary
 
 KINDS={"validation","recovery"}
 TRIGGERS={"scheduled","startup","manual"}
@@ -153,11 +154,15 @@ class MonitorStore:
             if table_exists(c,"botsettings"):
                 row=c.execute("SELECT global_gift_code_channel FROM botsettings WHERE id=1").fetchone()
                 global_id=row[0] if row else None
+        try:
+            distribution=distribution_summary(self.dashboard.gifts,now)
+        except (sqlite3.Error,OSError,ValueError):
+            distribution=None
         # User-visible source rows will be restricted to current same-guild cache.
         return {"alliance_count":len(aids),"queue":queue,"unknown":unknown,"sending":sending,
                 "recent":recent,"history":sorted(history,key=lambda x:x[2],reverse=True),
                 "sources":{cid:{"alliance_count":len(bound),"activity":journal.get(cid)} for cid,bound in sources.items()},
-                "global_id":global_id,"global_activity":journal.get(global_id),"alert":alert,"now":now}
+                "distribution":distribution,"global_id":global_id,"global_activity":journal.get(global_id),"alert":alert,"now":now}
 
 def runtime_state(cog):
     from utils.health_monitor import task_status

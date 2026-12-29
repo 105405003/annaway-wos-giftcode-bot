@@ -8,6 +8,9 @@ from datetime import datetime
 import discord
 import ssl
 import logging
+import time
+from utils.distribution_backoff import DistributionGuard
+from utils.gift_redemption_v2 import retry_after_seconds
 
 logger = logging.getLogger("gift_operationsapi")
 
@@ -55,7 +58,14 @@ class GiftCodeAPI:
         self.ssl_context.verify_mode = ssl.CERT_NONE
         
         self.logger = logging.getLogger("gift_operationsapi")
-        
+        self._rate_lock = asyncio.Lock()
+        self.distribution_guard = None
+        try:
+            self.distribution_guard = DistributionGuard()
+            self.logger.info("GiftCodeAPI: Phase 13 durable distribution guard ready")
+        except (sqlite3.Error, OSError):
+            self.logger.warning("GiftCodeAPI: distribution guard unavailable; outgoing publication paused")
+
         asyncio.create_task(self.start_api_check())
 
     async def _execute_with_retry(self, operation, *args, max_retries=3, delay=0.1):
@@ -118,17 +128,13 @@ class GiftCodeAPI:
             pass
     
     async def _wait_for_rate_limit(self):
-        """Enforce rate limiting between API calls."""
-        now = datetime.now().timestamp()
-        time_since_last_call = now - self.last_api_call
-        
-        if time_since_last_call < self.min_api_call_interval:
-            sleep_time = self.min_api_call_interval - time_since_last_call
-            sleep_time += random.uniform(0, 0.5)
-            await asyncio.sleep(sleep_time)
-            
-        self.last_api_call = datetime.now().timestamp()
-    
+        """Serialize the shared catalogue request spacing across tasks."""
+        async with self._rate_lock:
+            elapsed=time.monotonic()-self.last_api_call
+            if elapsed<self.min_api_call_interval:
+                await asyncio.sleep(self.min_api_call_interval-elapsed+random.uniform(0,0.5))
+            self.last_api_call=time.monotonic()
+
     async def _handle_api_error(self, response, response_text):
         """Handle API errors with appropriate backoff strategies."""
         if response.status == 429 or response.status == 1015: # Rate limit triggered - standard backoff
@@ -174,12 +180,15 @@ class GiftCodeAPI:
                         
                         try:
                             result = json.loads(response_text)
+                            if not isinstance(result,dict) or not isinstance(result.get('codes'),list) or not all(isinstance(x,str) for x in result['codes']):
+                                self.logger.warning('GiftCodeAPI: malformed catalogue list; synchronization skipped')
+                                return False
                             if 'error' in result or 'detail' in result:
                                 error_msg = result.get('error', result.get('detail', 'Unknown error'))
                                 self.logger.error(f"API returned error: {error_msg}")
                                 return False
                             
-                            api_giftcodes = result.get('codes', [])
+                            api_giftcodes = result['codes']
                             self.logger.info(f"Received {len(api_giftcodes)} codes from API")
                             
                             valid_codes = []
@@ -324,51 +333,11 @@ class GiftCodeAPI:
                                 self.logger.exception(f"Error committing new codes: {e}")
                             
                             api_code_set = {code for code, _ in valid_codes}
-                            codes_to_push = []
-                            for db_code, (db_date, db_status) in db_codes.items(): # Push our valid codes to the API if they're not already there
-                                if db_status != 'invalid' and db_status != 'pending':
-                                    if db_code not in api_code_set:
-                                        codes_to_push.append((db_code, db_date))
-                            
-                            if codes_to_push:
-                                self.logger.info(f"Pushing {len(codes_to_push)} validated codes to API")
-                                
-                                for db_code, db_date in codes_to_push:
-                                    try:
-                                        exists_in_api = await self.check_giftcode(db_code)
-                                        if exists_in_api:
-                                            self.logger.info(f"Code {db_code} already exists in API (verified via check)")
-                                            continue
-
-                                        date_obj = datetime.strptime(db_date, "%Y-%m-%d")
-                                        formatted_date = date_obj.strftime("%d.%m.%Y")
-                                        
-                                        data = {
-                                            'code': db_code,
-                                            'date': formatted_date
-                                        }
-                                        
-                                        await self._wait_for_rate_limit()
-                                        
-                                        async with session.post(self.api_url, json=data, headers=headers) as post_response:
-                                            if post_response.status == 409:
-                                                self.logger.info(f"Code {db_code} already exists in API")
-                                            elif post_response.status == 200:
-                                                self.logger.info(f"Successfully pushed code {db_code} to API")
-                                            else:
-                                                response_text = await post_response.text()
-                                                self.logger.warning(f"Failed to push code {db_code}: {post_response.status}, {response_text[:200]}")
-                                                
-                                                if "invalid" in response_text.lower(): # Code was rejected as invalid by API, mark it as invalid locally
-                                                    self.logger.warning(f"Code {db_code} marked invalid by API, updating local status")
-                                                    self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (db_code,))
-                                                    await self._safe_commit(self.conn, "mark code invalid")
-                                                
-                                                backoff_time = await self._handle_api_error(post_response, response_text)
-                                                await asyncio.sleep(backoff_time)
-                                    except Exception as e:
-                                        self.logger.exception(f"Error pushing code {db_code} to API: {e}")
-                                        await asyncio.sleep(self.error_backoff_time)
+                            # Only validated local codes may be published. The guard
+                            # re-reads current status after the network operations.
+                            for db_code, (_, db_status) in db_codes.items():
+                                if db_status=="validated" and db_code not in api_code_set:
+                                    await self._publish_distribution_code(session,headers,db_code)
 
                             self.current_backoff = self.error_backoff_time
                             self.logger.info("API synchronization completed successfully")
@@ -386,78 +355,89 @@ class GiftCodeAPI:
             self.logger.exception(f"Unexpected error in sync_with_api: {e}")
             return False
             
-    async def add_giftcode(self, giftcode: str) -> bool:
-        """Add a gift code to the API."""
-        try: # Check if code already exists in our database
-            self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,))
-            result = self.cursor.fetchone()
-            
-            if result:
-                if result[0] in ['invalid', 'pending']:
-                    return False
-            
-            exists_in_api = await self.check_giftcode(giftcode)
-            if exists_in_api: # Make sure we don't bother API with POST if it's not needed
-                self.logger.info(f"Code {giftcode} already exists in API - skipping POST")
-                return True
-            
-            connector = aiohttp.TCPConnector(ssl=self.ssl_context)
-            async with aiohttp.ClientSession(connector=connector) as session:
-                headers = {
-                    'Content-Type': 'application/json',
-                    'X-API-Key': self.api_key
-                }
-                
-                date_str = datetime.now().strftime("%d.%m.%Y")
-                data = {
-                    'code': giftcode,
-                    'date': date_str
-                }
-                
-                await self._wait_for_rate_limit()
-                
-                try:
-                    async with session.post(self.api_url, json=data, headers=headers) as response:
-                        response_text = await response.text()
-                        
-                        if response.status == 200:
-                            try:
-                                result = json.loads(response_text)
-                                if result.get('success') == True:
-                                    self.logger.info(f"Successfully added code {giftcode} to API")
-                                    self.cursor.execute(
-                                        "INSERT OR REPLACE INTO gift_codes (giftcode, date, validation_status) VALUES (?, ?, ?)", 
-                                        (giftcode, datetime.now().strftime("%Y-%m-%d"), "validated")
-                                    )
-                                    await self._safe_commit(self.conn, "add giftcode")
-                                    return True
-                                else:
-                                    self.logger.warning(f"API didn't confirm success for code {giftcode}: {response_text[:200]}")
-                                    return False
-                            except json.JSONDecodeError:
-                                self.logger.warning(f"Invalid JSON response when adding code {giftcode}: {response_text[:200]}")
-                                return False
-                        elif response.status == 409: # Consider this a success since the code is in the API
-                            self.logger.info(f"Code {giftcode} already exists in API")
-                            return True
-                        else:
-                            self.logger.warning(f"Failed to add code {giftcode} to API: {response.status}, {response_text[:200]}")
-                            if "invalid" in response_text.lower(): # Code was rejected as invalid by API, mark it as invalid locally
-                                self.logger.warning(f"Code {giftcode} marked invalid by API")
-                                self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (giftcode,))
-                                await self._safe_commit(self.conn, "mark code invalid")
-                            backoff_time = await self._handle_api_error(response, response_text)
-                            await asyncio.sleep(backoff_time)
-                            return False
+    async def _publish_distribution_code(self, session, headers, code):
+        """Publish only to the existing catalogue service; never claim game rewards.
 
-                except aiohttp.ClientError as e:
-                    self.logger.exception(f"HTTP error adding code {giftcode}: {e}")
+        A durable reservation is committed before the first network call.
+        A crash/cancellation, uncertain lookup, or failed POST holds the code
+        for at least one hour. A later attempt first checks remote existence.
+        """
+        token=None
+        try:
+            if self.distribution_guard is None:
+                self.distribution_guard=DistributionGuard()
+            guard=self.distribution_guard
+            entry=guard.reserve(code)
+            if not entry:
+                return False
+            token,local_date=entry
+            # Legacy dates may include time; do not invent a new date.
+            try:
+                formatted_date=datetime.fromisoformat(str(local_date)).strftime("%d.%m.%Y")
+            except (ValueError,TypeError):
+                guard.finish(code,token,"deferred","local_changed")
+                return False
+            await self._wait_for_rate_limit()
+            if not guard.still_valid(code,token):
+                guard.finish(code,token,"deferred","local_changed")
+                return False
+            async with session.get(self.api_url,params={"action":"check","giftcode":code},headers=headers,
+                                   timeout=aiohttp.ClientTimeout(total=30)) as checked:
+                delay=retry_after_seconds(checked.headers.get("Retry-After"))
+                if checked.status!=200:
+                    guard.finish(code,token,"deferred","rate_limit" if (checked.status==429 or (checked.status==503 and delay>0)) else "check_uncertain",delay)
                     return False
-            
-        except Exception as e:
-            self.logger.exception(f"Unexpected error adding code {giftcode}: {e}")
+                try:
+                    body=await checked.json()
+                except (ValueError,aiohttp.ClientError):
+                    body=None
+                exists=body.get("exists") if isinstance(body,dict) and not ("error" in body or "detail" in body) else None
+                if exists is True:
+                    return guard.finish(code,token,"confirmed","remote_present")
+                if exists is not False:
+                    guard.finish(code,token,"deferred","check_uncertain",delay)
+                    return False
+            await self._wait_for_rate_limit()
+            # The local code may have been invalidated during the remote lookup.
+            if not guard.still_valid(code,token):
+                guard.finish(code,token,"deferred","local_changed")
+                return False
+            async with session.post(self.api_url,json={"code":code,"date":formatted_date},headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=30)) as response:
+                delay=retry_after_seconds(response.headers.get("Retry-After"))
+                if response.status==200:
+                    try:
+                        body=await response.json()
+                    except (ValueError,aiohttp.ClientError):
+                        body=None
+                    if isinstance(body,dict) and body.get("success") is True:
+                        return guard.finish(code,token,"confirmed","published")
+                reason="rate_limit" if (response.status==429 or (response.status==503 and delay>0)) else ("rejected" if response.status==400 else "push_uncertain")
+                # The external distribution API is not authoritative for game
+                # validity; even rejection must not invalidate the local code.
+                guard.finish(code,token,"deferred",reason,delay)
+                self.logger.warning("GiftCodeAPI: outbound publication deferred (%s)",reason)
+                return False
+        except (sqlite3.Error,OSError,ValueError,TypeError,OverflowError,aiohttp.ClientError,asyncio.TimeoutError):
+            if token is not None:
+                try:
+                    self.distribution_guard.finish(code,token,"deferred","transport")
+                except (sqlite3.Error,OSError):
+                    pass # The pre-committed reservation is retained.
+            self.logger.warning("GiftCodeAPI: outbound publication unavailable; no local validity change")
             return False
-            
+
+    async def add_giftcode(self, giftcode: str) -> bool:
+        """Share an already locally validated code through one durable path."""
+        try:
+            connector=aiohttp.TCPConnector(ssl=self.ssl_context)
+            async with aiohttp.ClientSession(connector=connector) as session:
+                headers={"Content-Type":"application/json","X-API-Key":self.api_key}
+                return await self._publish_distribution_code(session,headers,giftcode)
+        except (aiohttp.ClientError,OSError,asyncio.TimeoutError):
+            self.logger.warning("GiftCodeAPI: outbound session unavailable")
+            return False
+
     async def remove_giftcode(self, giftcode: str, from_validation: bool = False) -> bool:
         """Remove a gift code from the API."""
         try:
