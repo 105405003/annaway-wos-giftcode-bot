@@ -6,7 +6,7 @@ import asyncio
 from i18n_manager import i18n, _
 from utils.permissions import requires_annaway_role, requires_annaway_role_button
 from .login_handler import LoginHandler
-from .member_hub import open_member_hub, notice, STORE, permission_scope
+from .member_hub import open_member_hub, notice, STORE, permission_scope, registration_notice
 from utils.member_management_v2 import RosterError
 
 class AllianceMemberOperations(commands.Cog):
@@ -47,15 +47,21 @@ class AllianceMemberOperations(commands.Cog):
         oper2="玩家 FID", state="目前州別（必填，例 4534）", nickname="遊戲暱稱"
     )
     async def add_command(self, interaction: discord.Interaction, oper1: str, oper2: str, state: str = "", nickname: str = ""):
-        """Public registration; never modifies an existing FID."""
+        """New registration or authorized transfer / review request."""
         try:
             if interaction.guild_id is None:
                 raise RosterError("請在伺服器頻道使用 /add。")
             if not state or not nickname:
-                raise RosterError("請使用 /add 並填寫州別與遊戲暱稱；既有成員請聯絡管理員。")
+                raise RosterError("請使用 /add 並填寫州別與遊戲暱稱。")
             aid = STORE.resolve_alliance(interaction.guild_id, oper1)
-            STORE.add(interaction.guild_id, aid, oper2, nickname, state)
-            await notice(interaction, "✅ 登記完成。請確認州別正確；實際兌換結果將在禮品碼處理時回報。")
+            try:
+                allowed = permission_scope(interaction)
+                admin = True
+            except RosterError:
+                admin, allowed = False, None
+            outcome = STORE.register(interaction.guild_id, aid, oper2, nickname, state,
+                                     actor=interaction.user.id, admin=admin, allowed=allowed)
+            await notice(interaction, registration_notice(outcome))
         except (RosterError, sqlite3.Error) as exc:
             await notice(interaction, str(exc) if isinstance(exc, RosterError) else "資料庫暫時無法寫入，請稍後重試。")
 

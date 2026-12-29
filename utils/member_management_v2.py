@@ -1,5 +1,6 @@
-"""Scoped member roster operations. No remote player lookup or schema migration."""
+"""Scoped roster operations, with additive local approval records."""
 import sqlite3
+import json
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -106,6 +107,135 @@ class MemberStore:
             conn.execute("INSERT INTO users (fid,nickname,kid,furnace_lv,alliance) VALUES (?,?,?,?,?)",
                          (fid, name, state, furnace or 0, str(aid)))
 
+
+    @staticmethod
+    def ensure_requests(conn):
+        conn.execute("""CREATE TABLE IF NOT EXISTS member_move_requests (
+            id INTEGER PRIMARY KEY, fid INTEGER NOT NULL, source_aid INTEGER NOT NULL,
+            source_guild INTEGER NOT NULL, target_aid INTEGER NOT NULL, target_guild INTEGER NOT NULL,
+            nickname TEXT NOT NULL, kid INTEGER NOT NULL, furnace INTEGER, snapshot TEXT NOT NULL,
+            requested_by INTEGER NOT NULL, source_by INTEGER, target_by INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            resolved_by INTEGER, resolved_at TEXT
+        )""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_pending_move_per_fid "
+                     "ON member_move_requests(fid) WHERE status='pending'")
+
+    @staticmethod
+    def snapshot(row):
+        return json.dumps(dict(row), sort_keys=True, ensure_ascii=False, default=str)
+
+    @staticmethod
+    def can_manage(guild, aid, owner_guild, allowed):
+        return guild == owner_guild and (allowed is None or aid in allowed)
+
+    @staticmethod
+    def current_fid(conn, fid):
+        return conn.execute("SELECT fid,nickname,kid,furnace_lv,alliance FROM users WHERE fid=?", (fid,)).fetchone()
+
+    @staticmethod
+    def current_binding(conn, aid):
+        return conn.execute("SELECT alliance_id,discord_server_id FROM roster_alliances.alliance_list WHERE alliance_id=?", (aid,)).fetchone()
+
+    @staticmethod
+    def update_registration(conn, fid, aid, name, state, furnace):
+        conn.execute("UPDATE users SET alliance=?,nickname=?,kid=?,furnace_lv=COALESCE(?,furnace_lv) WHERE fid=?",
+                     (str(aid), name, state, furnace, fid))
+
+    def register(self, guild, target, fid, name, state, furnace=None, *, actor, admin=False, allowed=None):
+        """Atomically create, update/move within scope, or request approval.
+
+        Public registration never changes an existing FID without approval.
+        An administrator may directly move only between alliances in their current
+        guild and current scope. Two separately scoped approvals cover other moves.
+        """
+        fid = positive(fid, "FID")
+        name, state, furnace = member_fields(name, state, furnace)
+        actor = positive(actor, "登記者")
+        with self.connect(True) as conn:
+            self.check_alliance(conn, guild, target, allowed if admin else None)
+            self.ensure_requests(conn)
+            current = self.current_fid(conn, fid)
+            if current is None:
+                conn.execute("INSERT INTO users (fid,nickname,kid,furnace_lv,alliance) VALUES (?,?,?,?,?)",
+                             (fid,name,state,furnace or 0,str(target)))
+                return "created"
+            source = self.current_binding(conn, current["alliance"])
+            if not source or not source["discord_server_id"]:
+                raise RosterError("既有登記需由管理員確認；未變更任何資料。")
+            source_aid, source_guild = source["alliance_id"], source["discord_server_id"]
+            if admin and self.can_manage(guild, source_aid, source_guild, allowed):
+                self.update_registration(conn, fid, target, name, state, furnace)
+                conn.execute("UPDATE member_move_requests SET status='superseded',resolved_by=?,resolved_at=CURRENT_TIMESTAMP "
+                             "WHERE fid=? AND status='pending'", (actor,fid))
+                return "updated" if source_aid == target else "moved"
+            if conn.execute("SELECT 1 FROM member_move_requests WHERE fid=? AND status='pending'",(fid,)).fetchone():
+                return "already_pending"
+            conn.execute("""INSERT INTO member_move_requests
+                (fid,source_aid,source_guild,target_aid,target_guild,nickname,kid,furnace,snapshot,requested_by)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (fid,source_aid,source_guild,target,guild,name,state,furnace,self.snapshot(current),actor))
+            return "pending"
+
+    def pending_requests(self, guild, allowed=None):
+        with self.connect() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_move_requests'").fetchone():
+                return []
+            rows = conn.execute("SELECT * FROM member_move_requests WHERE status='pending' AND (source_guild=? OR target_guild=?) ORDER BY id",
+                                (guild,guild)).fetchall()
+            result = []
+            for r in rows:
+                sides = self.request_sides(conn,r,guild,allowed)
+                if not sides:
+                    continue
+                # Only submitted data and review sides are exposed; never the source snapshot or other guild identity.
+                result.append({k:r[k] for k in ("id","fid","nickname","kid","source_by","target_by","created_at")} |
+                              {"sides":sides})
+            return result
+
+    def request_sides(self, conn, row, guild, allowed):
+        sides = []
+        for side in ("source","target"):
+            aid, owner = row[side+"_aid"], row[side+"_guild"]
+            binding = self.current_binding(conn,aid)
+            if binding and binding["discord_server_id"] == owner and self.can_manage(guild,aid,owner,allowed):
+                sides.append(side)
+        return sides
+
+    def review_request(self, guild, request_id, *, actor, allowed=None, approve=True):
+        actor = positive(actor, "審核者")
+        with self.connect(True) as conn:
+            self.ensure_requests(conn)
+            r = conn.execute("SELECT * FROM member_move_requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
+            if not r:
+                raise RosterError("申請已處理或不存在，請重新整理。")
+            sides = self.request_sides(conn,r,guild,allowed)
+            if not sides:
+                raise RosterError("你沒有此申請的審核權限。")
+            if not approve:
+                conn.execute("UPDATE member_move_requests SET status='rejected',resolved_by=?,resolved_at=CURRENT_TIMESTAMP WHERE id=?",(actor,request_id))
+                return "rejected"
+            current = self.current_fid(conn,r["fid"])
+            source, target = self.current_binding(conn,r["source_aid"]), self.current_binding(conn,r["target_aid"])
+            if not current or self.snapshot(current) != r["snapshot"] or not source or not target or source["discord_server_id"] != r["source_guild"] or target["discord_server_id"] != r["target_guild"]:
+                conn.execute("UPDATE member_move_requests SET status='stale',resolved_by=?,resolved_at=CURRENT_TIMESTAMP WHERE id=?",(actor,request_id))
+                return "stale"
+            for side in sides:
+                # A side is set only when the reviewer currently controls that side.
+                conn.execute(f"UPDATE member_move_requests SET {side}_by=COALESCE({side}_by,?) WHERE id=?",
+                             (actor,request_id))
+            now = conn.execute("SELECT source_by,target_by FROM member_move_requests WHERE id=?",(request_id,)).fetchone()
+            if now["source_by"] and now["target_by"]:
+                self.update_registration(conn,r["fid"],r["target_aid"],r["nickname"],r["kid"],r["furnace"])
+                conn.execute("UPDATE member_move_requests SET status='approved',resolved_by=?,resolved_at=CURRENT_TIMESTAMP WHERE id=?",(actor,request_id))
+                return "approved"
+            return "waiting"
+
+    @staticmethod
+    def supersede_pending(conn, fid):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_move_requests'").fetchone():
+            conn.execute("UPDATE member_move_requests SET status='superseded',resolved_at=CURRENT_TIMESTAMP WHERE fid=? AND status='pending'",(fid,))
+
     @staticmethod
     def check_member(conn, aid, fid):
         row = conn.execute("SELECT fid,nickname,kid,furnace_lv FROM users WHERE fid=? AND alliance=?",
@@ -124,6 +254,7 @@ class MemberStore:
                 raise RosterError("資料已被其他操作更新，請重新整理後再修改。")
             conn.execute("UPDATE users SET nickname=?,kid=?,furnace_lv=COALESCE(?,furnace_lv) WHERE fid=? AND alliance=?",
                          (name, state, furnace, fid, str(aid)))
+            self.supersede_pending(conn,fid)
 
     def transfer(self, guild, source, target, fid, allowed=None):
         fid = positive(fid, "FID")
@@ -134,6 +265,7 @@ class MemberStore:
             self.check_alliance(conn, guild, target, allowed)
             self.check_member(conn, source, fid)
             conn.execute("UPDATE users SET alliance=? WHERE fid=? AND alliance=?", (str(target), fid, str(source)))
+            self.supersede_pending(conn,fid)
 
     def remove(self, guild, aid, fid, confirmation, allowed=None):
         fid = positive(fid, "FID")
@@ -143,6 +275,7 @@ class MemberStore:
             self.check_alliance(conn, guild, aid, allowed)
             self.check_member(conn, aid, fid)
             conn.execute("DELETE FROM users WHERE fid=? AND alliance=?", (fid, str(aid)))
+            self.supersede_pending(conn,fid)
 
 
 def filtered_members(rows, query="", missing=False):

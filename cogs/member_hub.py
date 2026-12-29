@@ -30,6 +30,16 @@ def clean(value, limit=80):
     return discord.utils.escape_mentions(discord.utils.escape_markdown(str(value or "未填").replace("\n", " ")[:limit]))
 
 
+def registration_notice(outcome):
+    return {
+        "created":"✅ 成員已登記。",
+        "updated":"✅ 已更新既有成員，FID 與兌換歷史保留。",
+        "moved":"✅ 已自動轉移至目標聯盟，並更新州別；兌換歷史保留。",
+        "pending":"🕒 此 FID 已有登記；申請等待管理員審核。審核前不變更既有資料。",
+        "already_pending":"🕒 此 FID 已有待審核申請，未新增重複申請。請聯絡管理員。",
+    }[outcome]
+
+
 async def notice(interaction, text):
     if interaction.response.is_done():
         await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -76,6 +86,7 @@ class HubSession:
         if self.aid is None and len(alliances) == 1:
             self.aid = alliances[0]["alliance_id"]
         view = HubView(self)
+        pending_count = len(STORE.pending_requests(self.guild, allowed))
         if self.aid is None:
             embed = discord.Embed(title="成員中心", description="選擇要管理的聯盟。" if alliances else "此伺服器沒有你可管理的聯盟。請先建立聯盟或向管理員確認權限。", color=COLOR)
             page, self.alliance_page, pages = page_slice(alliances, self.alliance_page, 25)
@@ -84,6 +95,7 @@ class HubSession:
                 view.button("上一頁", "aprev", row=1, disabled=self.alliance_page == 0)
                 view.button("下一頁", "anext", row=1, disabled=self.alliance_page + 1 == pages)
                 embed.set_footer(text=f"聯盟 {len(alliances)} 個 · {self.alliance_page + 1}/{pages} 頁")
+            view.button(f"登記審核 ({pending_count})", "requests", row=3, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
         else:
             alliance, rows = STORE.members(self.guild, self.aid, allowed)
             missing = sum(not state_valid(r["kid"]) for r in rows)
@@ -111,22 +123,27 @@ class HubSession:
                     lines.append(f"{'▸ ' if self.selected == r['fid'] else ''}**{clean(r['nickname'], 48)}** · {state}\nFID `{r['fid']}`")
                     options.append(discord.SelectOption(label=str(r["nickname"] or "未填暱稱")[:80].replace("\n", " "), value=str(r["fid"]), description=f"{state} · FID {r['fid']}"[:100], default=r["fid"] == self.selected))
                 embed.add_field(name=filters, value="\n".join(lines)[:1024], inline=False)
-                view.select("選擇一位成員", options, "member")
+                view.select("選擇一位成員", options, "member", row=2)
             else:
                 embed.add_field(name=filters, value="沒有符合的成員。可清除篩選或新增成員。", inline=False)
             embed.set_footer(text=f"{len(matched)} 筆 · {self.page+1}/{pages} 頁 · 依登記資料，非即時查詢 · 逾時請 /members")
             if selected:
                 embed.add_field(name="目前選取", value=f"{clean(selected['nickname'])} · `{selected['fid']}`\n州別：{selected['kid'] if state_valid(selected['kid']) else '待補'} · 熔爐原始等級：{selected['furnace_lv'] or '未知'}", inline=False)
-            view.button("上一頁", "prev", row=1, disabled=self.page == 0)
-            view.button("下一頁", "next", row=1, disabled=self.page + 1 == pages)
+            # Global actions first; filters precede the member selector;
+            # selection-dependent operations are visually separate.
+            view.button("新增／登記", "add", row=0, style=discord.ButtonStyle.success)
+            view.button(f"登記審核 ({pending_count})", "requests", row=0, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
+            view.button("切換聯盟", "switch", row=0, disabled=len(alliances) < 2)
             view.button("搜尋", "search", row=1)
-            view.button("全部成員" if self.missing else "待補州別", "filter", row=2, style=discord.ButtonStyle.primary if missing and not self.missing else discord.ButtonStyle.secondary)
-            view.button("清除篩選", "clear", row=2, disabled=not (self.query or self.missing))
-            view.button("新增成員", "add", row=3, style=discord.ButtonStyle.success)
-            view.button("編輯", "edit", row=3, disabled=selected is None)
-            view.button("轉移", "transfer", row=3, disabled=selected is None or len(alliances) < 2)
-            view.button("移除", "remove", row=3, disabled=selected is None, style=discord.ButtonStyle.danger)
-            view.button("切換聯盟", "switch", row=4, disabled=len(alliances) < 2)
+            view.button("全部成員" if self.missing else f"待補州別 ({missing})", "filter", row=1,
+                        style=discord.ButtonStyle.primary if self.missing else discord.ButtonStyle.secondary)
+            view.button("清除篩選", "clear", row=1, disabled=not (self.query or self.missing))
+            if selected:
+                view.button("編輯成員", "edit", row=3)
+                view.button("轉移成員", "transfer", row=3, disabled=len(alliances) < 2)
+                view.button("移除", "remove", row=3, style=discord.ButtonStyle.danger)
+            view.button("上一頁", "prev", row=4, disabled=self.page == 0)
+            view.button("下一頁", "next", row=4, disabled=self.page + 1 == pages)
         view.button("重新整理", "refresh", row=4)
         view.button("返回設定", "back", row=4)
         if status:
@@ -159,8 +176,8 @@ class HubView(discord.ui.View):
         btn.callback = callback
         self.add_item(btn)
 
-    def select(self, placeholder, options, action):
-        menu = discord.ui.Select(placeholder=placeholder, options=options, custom_id=PREFIX+action, row=0)
+    def select(self, placeholder, options, action, row=0):
+        menu = discord.ui.Select(placeholder=placeholder, options=options, custom_id=PREFIX+action, row=row)
         async def callback(interaction):
             await self.action(interaction, action, menu.values[0])
         menu.callback = callback
@@ -214,6 +231,9 @@ class HubView(discord.ui.View):
                 s.selected = None
             elif action == "clear":
                 s.missing, s.query, s.page, s.selected = False, "", 0, None
+            elif action == "requests":
+                await RequestView(s).show(interaction)
+                return
             elif action in {"add", "edit", "search", "remove"}:
                 selected = s.current(interaction) if action in {"edit", "remove"} else None
                 await interaction.response.send_modal(HubModal(s, action, selected))
@@ -229,7 +249,7 @@ class HubView(discord.ui.View):
 
 class HubModal(discord.ui.Modal):
     def __init__(self, session, action, member=None):
-        title = {"add":"新增成員", "edit":"編輯成員", "search":"搜尋成員", "remove":"確認移除成員"}[action]
+        title = {"add":"新增／登記成員", "edit":"編輯成員", "search":"搜尋成員", "remove":"確認移除成員"}[action]
         super().__init__(title=title, custom_id=PREFIX+"modal:"+action+":"+secrets.token_hex(8), timeout=300)
         self.session, self.action, self.member, self.aid = session, action, member, session.aid
         if action == "search":
@@ -258,10 +278,11 @@ class HubModal(discord.ui.Modal):
                 s.query, s.page, s.selected = self.query.value, 0, None
                 status = None
             elif self.action == "add":
-                STORE.add(s.guild, self.aid, self.fid.value, self.name.value, self.state.value, self.furnace.value, allowed)
-                s.selected = int(self.fid.value)
+                outcome = STORE.register(s.guild, self.aid, self.fid.value, self.name.value, self.state.value,
+                                         self.furnace.value, actor=interaction.user.id, admin=True, allowed=allowed)
+                s.selected = int(self.fid.value) if outcome in {"created","updated","moved"} else None
                 s.query, s.missing = "", False
-                status = "✅ 成員已登記。州別已填寫，尚未驗證實際兌換。"
+                status = registration_notice(outcome)
             elif self.action == "edit":
                 STORE.edit(s.guild, self.aid, self.member["fid"], self.name.value, self.state.value, self.furnace.value, allowed, expected=self.member)
                 status = "✅ 成員資料已更新。"
@@ -276,6 +297,70 @@ class HubModal(discord.ui.Modal):
     async def on_error(self, interaction, error):
         log.exception("Member modal failed", exc_info=error)
         await notice(interaction, "操作未能完成，請重新整理確認資料。")
+
+
+class RequestView(HubView):
+    def __init__(self, session):
+        super().__init__(session)
+        self.page, self.selected = 0, None
+
+    async def show(self, interaction, status=None):
+        allowed = self.session.scope(interaction)
+        rows = STORE.pending_requests(self.session.guild, allowed)
+        page, self.page, pages = page_slice(rows, self.page, 8)
+        selected = next((r for r in page if r["id"] == self.selected), None)
+        if selected is None:
+            self.selected = None
+        self.clear_items()
+        embed = discord.Embed(title="登記／移轉審核", description=f"{len(rows)} 筆待審核。跨伺服器需原聯盟及新聯盟雙方核准。", color=COLOR)
+        if status:
+            embed.description += "\n" + status
+        if page:
+            lines = []
+            options = []
+            for r in page:
+                side = "／".join("原聯盟" if x=="source" else "新聯盟" for x in r["sides"])
+                lines.append(f"**{clean(r['nickname'],40)}** · FID `{r['fid']}` · #{r['kid']}\n{side} · 原方 {'✓' if r['source_by'] else '待審'}／新方 {'✓' if r['target_by'] else '待審'}")
+                options.append(discord.SelectOption(label=f"{str(r['nickname'])[:60]} · {r['fid']}"[:100],value=str(r["id"]),default=self.selected==r["id"]))
+            embed.add_field(name="申請資料（由登記者提供）",value="\n".join(lines)[:1024],inline=False)
+            self.select("選擇申請",options,"request")
+        else:
+            embed.add_field(name="待審核",value="目前沒有待審核申請。",inline=False)
+        if selected:
+            embed.add_field(name="已選取",value=f"FID `{selected['fid']}` · #{selected['kid']}\n請核對遊戲資料後審核。",inline=False)
+        self.button("核准", "approve", row=1, disabled=selected is None,style=discord.ButtonStyle.success)
+        self.button("拒絕", "reject", row=1, disabled=selected is None,style=discord.ButtonStyle.danger)
+        self.button("上一頁","rp",row=2,disabled=self.page==0)
+        self.button("下一頁","rn",row=2,disabled=self.page+1==pages)
+        self.button("返回成員中心","return",row=2)
+        await interaction.response.edit_message(embed=embed,view=self,allowed_mentions=discord.AllowedMentions.none())
+
+    async def action(self, interaction, action, value=None):
+        try:
+            allowed = self.session.scope(interaction)
+            status=None
+            if action == "return":
+                await self.session.show(interaction)
+                return
+            if action == "request":
+                self.selected=int(value)
+            elif action in {"approve","reject"}:
+                if self.selected is None:
+                    raise RosterError("請先選擇申請。")
+                result=STORE.review_request(self.session.guild,self.selected,actor=interaction.user.id,
+                                            allowed=allowed,approve=action=="approve")
+                status={"approved":"✅ 已完成登記／移轉。", "rejected":"已拒絕，原有資料不變。",
+                        "waiting":"已核准此方，等待另一方審核。", "stale":"資料已經變更，請重新登記。"}[result]
+                self.selected=None
+            elif action=="rp":
+                self.page-=1
+                self.selected=None
+            elif action=="rn":
+                self.page+=1
+                self.selected=None
+            await self.show(interaction,status)
+        except (RosterError,sqlite3.Error) as exc:
+            await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請重新整理。")
 
 
 class TransferView(HubView):

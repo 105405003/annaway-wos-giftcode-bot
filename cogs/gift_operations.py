@@ -1,5 +1,6 @@
 import discord
 from discord.ext import commands
+from discord import app_commands
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -148,6 +149,7 @@ class GiftOperations(commands.Cog):
         # Gift Code Validation Queue System
         self.validation_queue = deque()
         self.validation_in_progress = False
+        self.active_queue_item = None
         self.validation_queue_lock = asyncio.Lock()
         self.validation_queue_task = None
         self._last_retry_check_date = None  # 追蹤上次重試檢查日期
@@ -185,9 +187,16 @@ class GiftOperations(commands.Cog):
         cleaned = ''.join(char for char in giftcode if unicodedata.category(char)[0] != 'C')
         return cleaned.strip()
     
-    async def add_to_validation_queue(self, giftcode, source, message=None, channel=None, operation_type='automatic', alliance_id=None, interaction=None):
+    async def add_to_validation_queue(self, giftcode, source, message=None, channel=None, operation_type='automatic', alliance_id=None, interaction=None, *, target_mode=None, target_fids=None, expected_guild=None):
         """Add a gift code to the validation queue for processing."""
         async with self.validation_queue_lock:
+            existing = list(self.validation_queue) + ([self.active_queue_item] if self.active_queue_item else [])
+            if operation_type == "automatic" and any(q.get("operation_type")=="automatic" and q.get("giftcode")==giftcode for q in existing):
+                return False
+            if operation_type in {"redemption","dashboard_redemption","recovery"}:
+                if any(q.get("giftcode")==giftcode and str(q.get("alliance_id"))==str(alliance_id) and
+                       q.get("operation_type") in {"redemption","dashboard_redemption","recovery"} for q in existing):
+                    return False
             queue_item = {
                 'giftcode': giftcode,
                 'source': source,
@@ -197,7 +206,10 @@ class GiftOperations(commands.Cog):
                 'status': 'queued',
                 'operation_type': operation_type,
                 'alliance_id': alliance_id,
-                'interaction': interaction
+                'interaction': interaction,
+                'target_mode': target_mode,
+                'target_fids': tuple(target_fids) if target_fids is not None else None,
+                'expected_guild': expected_guild
             }
             self.validation_queue.append(queue_item)
             self.logger.info(f"Added gift code '{giftcode}' to validation queue (source: {source}, type: {operation_type}, queue length: {len(self.validation_queue)})")
@@ -205,6 +217,7 @@ class GiftOperations(commands.Cog):
             # Start queue processing if not already running
             if not self.validation_queue_task or self.validation_queue_task.done():
                 self.validation_queue_task = asyncio.create_task(self.process_validation_queue())
+            return True
     
     async def process_validation_queue(self):
         """Process the validation queue one item at a time."""
@@ -219,6 +232,7 @@ class GiftOperations(commands.Cog):
                 
                 queue_item = self.validation_queue.popleft()
                 self.validation_in_progress = True
+                self.active_queue_item = queue_item
                 
             try:
                 await self._process_queue_item(queue_item)
@@ -226,6 +240,7 @@ class GiftOperations(commands.Cog):
                 self.logger.exception(f"Error processing queue item {queue_item['giftcode']}: {e}")
             finally:
                 self.validation_in_progress = False
+                self.active_queue_item = None
                 await asyncio.sleep(0.5)  # Small delay between validations
         
         self.logger.info("Validation queue processing completed")
@@ -242,6 +257,41 @@ class GiftOperations(commands.Cog):
         
         self.logger.info(f"Processing gift code '{giftcode}' from queue (source: {source}, type: {operation_type})")
         
+        # New jobs are constrained to their confirmed alliance, current permissions,
+        # current validation status and eligible FIDs at execution time.
+        if operation_type in {"dashboard_redemption", "recovery"}:
+            from types import SimpleNamespace
+            from .member_hub import permission_scope
+            from utils.gift_dashboard import GiftDashboardStore
+            from utils.member_management_v2 import RosterError
+            guild_id = queue_item.get("expected_guild")
+            allowed = None
+            try:
+                current = self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(alliance_id,)).fetchone()
+                if not current or current[0]!=guild_id:
+                    raise RosterError("聯盟已變更")
+                if operation_type=="dashboard_redemption":
+                    guild = self.bot.get_guild(guild_id)
+                    member = guild.get_member(interaction.user.id) if guild and interaction else None
+                    if member is None:
+                        raise RosterError("無法驗證目前管理權限")
+                    allowed=permission_scope(SimpleNamespace(user=member,guild_id=guild_id))
+                else:
+                    auto=self.cursor.execute("SELECT status FROM giftcodecontrol WHERE alliance_id=?",(alliance_id,)).fetchone()
+                    if not auto or auto[0]!=1:
+                        return
+                mode=queue_item.get("target_mode")
+                if mode not in {"new","retry","recover"}:
+                    raise RosterError("不支援的兌換類型")
+                current_fids=set(GiftDashboardStore().eligible(guild_id,alliance_id,giftcode,mode,allowed))
+                confirmed=set(queue_item.get("target_fids") or ())
+                fids=current_fids & confirmed
+                if fids:
+                    await self.use_giftcode_for_alliance(alliance_id,giftcode,target_mode=mode,target_fids=fids,expected_guild=guild_id)
+            except (RosterError,sqlite3.Error):
+                self.logger.warning("GiftOps: scoped job cancelled because permission, roster or code changed")
+            return
+
         # Handle redemption
         if operation_type == 'redemption':
             if alliance_id:
@@ -277,7 +327,17 @@ class GiftOperations(commands.Cog):
                             "SELECT discord_server_id FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
                         ).fetchone()
                         allowed = bool(bound and bound[0] and str(bound[0]) == str(interaction.guild_id))
-                    completed = await self.use_giftcode_for_alliance(alliance_id, giftcode) if allowed else False
+                    if allowed and interaction is None:
+                        from utils.gift_dashboard import GiftDashboardStore
+                        binding=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(alliance_id,)).fetchone()
+                        auto=self.cursor.execute("SELECT status FROM giftcodecontrol WHERE alliance_id=?",(alliance_id,)).fetchone()
+                        if binding and binding[0] and auto and auto[0]==1:
+                            fids=GiftDashboardStore().eligible(binding[0],alliance_id,giftcode,"recover")
+                            completed=await self.use_giftcode_for_alliance(alliance_id,giftcode,target_mode="recover",target_fids=fids,expected_guild=binding[0]) if fids else True
+                        else:
+                            completed=False
+                    else:
+                        completed = await self.use_giftcode_for_alliance(alliance_id, giftcode) if allowed else False
                     
                     # Update the message with completion status if we have a message to update
                     if interaction and progress_message:
@@ -309,8 +369,9 @@ class GiftOperations(commands.Cog):
             return
         
         # Check if code already exists
-        self.cursor.execute("SELECT 1 FROM gift_codes WHERE giftcode = ?", (giftcode,))
-        if self.cursor.fetchone():
+        self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,))
+        existing = self.cursor.fetchone()
+        if existing:
             self.logger.info(f"Code '{giftcode}' already exists in database.")
             if message and channel:
                 try:
@@ -320,7 +381,8 @@ class GiftOperations(commands.Cog):
             
             # 即使禮品碼已存在，仍然觸發自動兌換（與手動新增一致）
             self.logger.info(f"[_process_queue_item] Triggering auto-use for existing code '{giftcode}'")
-            await self._process_auto_use(giftcode)
+            if existing[0] == 'validated':
+                await self._process_auto_use(giftcode)
             return
         
         # Show processing message if from channel
@@ -454,14 +516,14 @@ class GiftOperations(commands.Cog):
                 alliance_id = alliance[0]
                 try:
                     self.logger.info(f"[start_automatic_redemption] Adding to queue: alliance {alliance_id}, code {giftcode}")
-                    await self.add_to_validation_queue(
+                    queued = await self.add_to_validation_queue(
                         giftcode=giftcode,
                         source='manual-create',
                         operation_type='redemption',
                         alliance_id=alliance_id,
                         interaction=None
                     )
-                    redeemed_count += 1
+                    redeemed_count += int(bool(queued))
                 except Exception as e:
                     self.logger.error(f"Error queuing redemption for alliance {alliance_id}: {e}")
             
@@ -872,11 +934,14 @@ class GiftOperations(commands.Cog):
 
 
 
-    async def claim_giftcode_rewards_wos(self, player_id, giftcode, *, skip_cache=False, expected_alliance_id=None):
+    async def claim_giftcode_rewards_wos(self, player_id, giftcode, *, skip_cache=False, expected_alliance_id=None, expected_guild=None, target_mode=None):
         """State-aware redemption. No legacy login/CAPTCHA; only roster-backed FIDs."""
         giftcode = self.clean_gift_code(giftcode)
         start = time.monotonic()
         status = "ERROR"
+        attempted = False
+        attempted_alliance = None
+        kid = None
         try:
             if player_id is None:
                 status = "NO_STATE"
@@ -904,6 +969,41 @@ class GiftOperations(commands.Cog):
                 wait = self._redemption_not_before - time.monotonic()
                 if wait > 0:
                     await asyncio.sleep(wait)
+                # The cooldown may be long. Re-read the latest roster and cached
+                # success under the serialization lock before sending anything.
+                with closing(sqlite3.connect("file:db/users.sqlite?mode=ro", uri=True, timeout=10)) as db:
+                    row = db.execute("SELECT kid, alliance FROM users WHERE fid = ?", (player_id,)).fetchone()
+                if not row or (expected_alliance_id is not None and str(row[1]) != str(expected_alliance_id)):
+                    status = "MEMBER_NOT_IN_ALLIANCE"
+                    return status
+                kid = normalize_state(row[0])
+                if kid is None:
+                    status = "NO_STATE"
+                    return status
+                if not skip_cache:
+                    cached=self.cursor.execute("SELECT status FROM user_giftcodes WHERE fid=? AND giftcode=?",(player_id,giftcode)).fetchone()
+                    if cached and cached[0] in SUCCESS_STATUSES:
+                        status=cached[0]
+                        return status
+                attempted_alliance = row[1]
+                if expected_guild is not None:
+                    current=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(attempted_alliance,)).fetchone()
+                    if not current or current[0]!=expected_guild:
+                        status="MEMBER_NOT_IN_ALLIANCE"
+                        return status
+                if target_mode is not None:
+                    from utils.gift_dashboard import eligible_status, classify_member, table_exists
+                    previous=self.cursor.execute("SELECT status FROM user_giftcodes WHERE fid=? AND giftcode=?",(player_id,giftcode)).fetchone()
+                    attempt={}
+                    if table_exists(self.conn,"gift_redemption_attempts"):
+                        found=self.cursor.execute("SELECT status FROM gift_redemption_attempts WHERE fid=? AND giftcode=? AND alliance_id=? AND kid=?",
+                                                  (player_id,giftcode,attempted_alliance,kid)).fetchone()
+                        if found:
+                            attempt[(int(player_id),kid)]=found[0]
+                    checked=classify_member({"fid":int(player_id),"kid":kid},previous[0] if previous else None,attempt)
+                    if not eligible_status(checked,target_mode):
+                        status="NO_LONGER_ELIGIBLE"
+                        return status
                 payload = self.encode_data({
                     "fid": str(player_id), "cdk": giftcode, "kid": str(kid),
                     "time": str(int(time.time())),
@@ -918,6 +1018,7 @@ class GiftOperations(commands.Cog):
                             body = {}
                         return response.status_code, body, response.headers.get("Retry-After")
                 self.processing_stats["redemption_submissions"] += 1
+                attempted = True
                 http_status, body, retry_after = await asyncio.to_thread(submit)
                 status = classify_response(http_status, body)
                 delay = retry_after_seconds(retry_after)
@@ -941,6 +1042,12 @@ class GiftOperations(commands.Cog):
             status = "ERROR"
             self.logger.exception("GiftOps: unexpected redemption failure")
         finally:
+            if attempted:
+                try:
+                    from utils.gift_dashboard import record_attempt
+                    record_attempt(self.conn, player_id, giftcode, attempted_alliance, kid, status)
+                except Exception:
+                    self.logger.exception("GiftOps: could not persist redemption attempt; result may be incomplete")
             self.processing_stats["total_fids_processed"] += 1
             self.processing_stats["total_processing_time"] += time.monotonic() - start
             self.logger.info("GiftOps: FID %s code %s completed: %s", player_id, giftcode, status)
@@ -1360,126 +1467,27 @@ class GiftOperations(commands.Cog):
 
     @tasks.loop(hours=12)
     async def auto_retry_redemption_loop(self):
-        """每天台灣時間 8:00 和 20:00 檢查未完全兌換的禮品碼，並重試失敗的FID"""
-        from datetime import datetime, timezone
-        import pytz
-        
-        # 取得台灣時區的當前時間
-        taiwan_tz = pytz.timezone('Asia/Taipei')
-        now_taiwan = datetime.now(taiwan_tz)
-        
-        loop_start_time = now_taiwan
-        self.logger.info(f"\n[自動重試] 開始自動重試檢查 - 台灣時間 {loop_start_time.strftime('%Y-%m-%d %H:%M:%S')}")
-        
+        """Only first attempts and explicitly transient outcomes for enabled alliances."""
+        from utils.gift_dashboard import GiftDashboardStore
+        from utils.member_management_v2 import RosterError
+        store=GiftDashboardStore()
         try:
-            # 1. 獲取所有有效的禮品碼
-            self.cursor.execute("""
-                SELECT giftcode 
-                FROM gift_codes 
-                WHERE validation_status = 'validated'
-            """)
-            valid_codes = [row[0] for row in self.cursor.fetchall()]
-            
-            if not valid_codes:
-                self.logger.info("[自動重試] 沒有找到有效的禮品碼")
-                return
-            
-            self.logger.info(f"[自動重試] 找到 {len(valid_codes)} 個有效禮品碼需要檢查")
-            
-            # 2. 獲取所有啟用自動兌換的聯盟
-            self.cursor.execute("SELECT alliance_id FROM giftcodecontrol WHERE status = 1")
-            enabled_alliances = [row[0] for row in self.cursor.fetchall()]
-            
-            if not enabled_alliances:
-                self.logger.info("[自動重試] 沒有找到啟用的聯盟")
-                return
-            
-            self.logger.info(f"[自動重試] 檢查 {len(enabled_alliances)} 個已啟用的聯盟")
-            
-            retry_count = 0
-            total_unredeemed = 0
-            
-            # 3. 對每個聯盟和每個禮品碼檢查
-            for alliance_id in enabled_alliances:
-                # 獲取聯盟名稱
-                with sqlite3.connect('db/alliance.sqlite') as alliance_conn:
-                    alliance_cursor = alliance_conn.cursor()
-                    alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-                    alliance_result = alliance_cursor.fetchone()
-                    alliance_name = alliance_result[0] if alliance_result else f"Alliance {alliance_id}"
-                
-                # 獲取該聯盟的所有成員
-                with sqlite3.connect('db/users.sqlite') as users_conn:
-                    users_cursor = users_conn.cursor()
-                    users_cursor.execute("""
-                        SELECT fid, nickname 
-                        FROM users 
-                        WHERE alliance = ? 
-                        ORDER BY fid
-                    """, (str(alliance_id),))
-                    members = users_cursor.fetchall()
-                
-                if not members:
-                    self.logger.info(f"[自動重試] 聯盟 {alliance_name} 沒有成員")
+            codes=[r["code"] for r in store.codes() if r["validation"]=="validated"]
+            alliances=self.cursor.execute("SELECT alliance_id FROM giftcodecontrol WHERE status=1").fetchall()
+            for (aid,) in alliances:
+                binding=self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id=?",(aid,)).fetchone()
+                if not binding or not binding[0]:
                     continue
-                
-                self.logger.info(f"[自動重試] 檢查聯盟 {alliance_name}，共 {len(members)} 名成員")
-                
-                for giftcode in valid_codes:
-                    # 檢查這個禮品碼對這個聯盟的兌換情況
-                    unredeemed_fids = []
-                    
-                    for fid, nickname in members:
-                        # 檢查是否已成功兌換
-                        self.cursor.execute("""
-                            SELECT status 
-                            FROM user_giftcodes 
-                            WHERE fid = ? AND giftcode = ?
-                        """, (fid, giftcode))
-                        result = self.cursor.fetchone()
-                        
-                        if not result:
-                            # 完全沒有兌換記錄
-                            unredeemed_fids.append((fid, nickname, "無記錄"))
-                        elif result[0] not in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE"]:
-                            # 有記錄但不是成功狀態
-                            unredeemed_fids.append((fid, nickname, result[0]))
-                    
-                    # 如果有未兌換的FID，排程重試
-                    if unredeemed_fids:
-                        total_unredeemed += len(unredeemed_fids)
-                        self.logger.info(f"[自動重試] 禮品碼 '{giftcode}' 在聯盟 {alliance_name}: {len(unredeemed_fids)}/{len(members)} 需要重試")
-                        
-                        # 記錄前5個需要重試的FID（用於日誌）
-                        sample_fids = unredeemed_fids[:5]
-                        sample_info = ", ".join([f"{fid}({status})" for fid, _, status in sample_fids])
-                        self.logger.info(f"[自動重試] 樣本 FID: {sample_info}{'...' if len(unredeemed_fids) > 5 else ''}")
-                        
-                        # 排程重新兌換（整個聯盟）
-                        await self.add_to_validation_queue(
-                            giftcode=giftcode,
-                            source='自動重試系統',
-                            operation_type='redemption',
-                            alliance_id=alliance_id,
-                            interaction=None
-                        )
-                        retry_count += 1
-                        
-                        self.logger.info(f"[自動重試] 已排程重試: {giftcode} for {alliance_name}")
-                        
-                        # 避免同時排程太多
-                        await asyncio.sleep(1)
-            
-            # 使用相同時區的時間計算
-            taiwan_tz = pytz.timezone('Asia/Taipei')
-            loop_end_time = datetime.now(taiwan_tz)
-            duration = loop_end_time - loop_start_time
-            self.logger.info(f"[自動重試] 完成！已排程 {retry_count} 個重試操作，共 {total_unredeemed} 個未兌換 FID。耗時: {duration}\n")
-            
-        except Exception as e:
-            self.logger.exception(f"[自動重試] 自動重試循環發生錯誤: {e}")
-            import traceback
-            self.logger.error(f"[自動重試] Traceback: {traceback.format_exc()}")
+                for code in codes:
+                    try:
+                        fids=store.eligible(binding[0],aid,code,"recover")
+                        if fids:
+                            await self.add_to_validation_queue(code,"auto-recovery",operation_type="recovery",alliance_id=aid,
+                                target_mode="recover",target_fids=fids,expected_guild=binding[0])
+                    except RosterError:
+                        continue
+        except sqlite3.Error:
+            self.logger.exception("GiftOps: recovery queue database unavailable")
 
     @auto_retry_redemption_loop.before_loop
     async def before_auto_retry_loop(self):
@@ -1967,46 +1975,12 @@ class GiftOperations(commands.Cog):
         )
 
     async def show_gift_menu(self, interaction: discord.Interaction):
-        try:
-            # Defer if not already done
-            if not interaction.response.is_done():
-                await interaction.response.defer(ephemeral=True)
-            
-            embed = discord.Embed(
-                title=_('gift_code_operations', 'SETTINGS'),
-                description=(
-                    f"{_('please_select_operation', 'GIFT_CODE')}\n\n"
-                    f"**{_('available_operations', 'GIFT_CODE')}**\n"
-                    f"{_('separator', 'OTHER_FEATURES')}\n"
-                    f"🎁 **{_('add_gift_code', 'GIFT_CODE')}**\n"
-                    f"└ {_('add_gift_code_description', 'GIFT_CODE')}\n"
-                    f"{_('separator', 'OTHER_FEATURES')}\n\n"
-                    f"⏰ **更新時間**\n"
-                    f"└ 禮品碼每日更新：00:00 與 12:00 UTC\n"
-                    f"└ (台灣時間 08:00 與 20:00)"
-                ),
-                color=discord.Color.gold()
-            )
-            
-            view = SimplifiedGiftView(self)
-            
-            # 優先嘗試編輯 original response
-            try:
-                await interaction.edit_original_response(embed=embed, view=view)
-            except discord.NotFound:
-                # 如果 original response 不存在，就用 followup
-                await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-                
-        except Exception as e:
-            print(f"Error in show_gift_menu: {e}")
-            error_msg = _('error_occurred_try_again', 'ERRORS')
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(error_msg, ephemeral=True)
-                else:
-                    await interaction.followup.send(error_msg, ephemeral=True)
-            except Exception:
-                pass
+        from .gift_hub import open_gift_hub
+        await open_gift_hub(self, interaction)
+
+    @app_commands.command(name="gifts", description="禮品碼管理中心：州別成效、紀錄與重試")
+    async def gifts_command(self, interaction: discord.Interaction):
+        await self.show_gift_menu(interaction)
 
     async def test_gift_code(self, interaction: discord.Interaction):
         """測試禮品碼功能"""
@@ -3309,7 +3283,7 @@ class GiftOperations(commands.Cog):
             ephemeral=True
         )
 
-    async def use_giftcode_for_alliance(self, alliance_id, giftcode):
+    async def use_giftcode_for_alliance(self, alliance_id, giftcode, *, target_mode=None, target_fids=None, expected_guild=None):
         """Redeem a bound alliance even without a usable progress channel."""
         channel = None
         status_message = None
@@ -3332,6 +3306,8 @@ class GiftOperations(commands.Cog):
                 self.logger.error("GiftOps: alliance %s has no valid current guild; redemption refused", alliance_id)
                 return False
             alliance_name, guild_id = row[0], int(row[1])
+            if expected_guild is not None and guild_id != expected_guild:
+                return False
             # Channel availability must never control reward eligibility. Strictly
             # validate ownership of every possible progress channel before posting.
             candidate_ids = []
@@ -3363,6 +3339,10 @@ class GiftOperations(commands.Cog):
                 return False
             with closing(sqlite3.connect("file:db/users.sqlite?mode=ro", uri=True, timeout=10)) as db:
                 members = db.execute("SELECT fid, nickname FROM users WHERE alliance = ? ORDER BY fid", (str(alliance_id),)).fetchall()
+            if target_mode is not None:
+                from utils.gift_dashboard import GiftDashboardStore
+                eligible = set(GiftDashboardStore().eligible(guild_id,alliance_id,giftcode,target_mode))
+                members = [m for m in members if m[0] in eligible and m[0] in set(target_fids or ())]
             if not members:
                 self.logger.warning("GiftOps: no members in alliance %s", alliance_id)
                 return False
@@ -3395,7 +3375,7 @@ class GiftOperations(commands.Cog):
                 # Bound retries. No repeated sign/access denials or state probing.
                 for attempt in range(3):
                     await asyncio.sleep(1)
-                    status = await self.claim_giftcode_rewards_wos(fid, giftcode, expected_alliance_id=alliance_id)
+                    status = await self.claim_giftcode_rewards_wos(fid, giftcode, expected_alliance_id=alliance_id, expected_guild=guild_id, target_mode=("retry" if attempt else target_mode) if target_mode else None)
                     if status not in RETRYABLE_STATUSES or attempt == 2:
                         break
                     await asyncio.sleep(60 if status == "TIMEOUT_RETRY" else 5)

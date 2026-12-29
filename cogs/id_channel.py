@@ -113,8 +113,10 @@ class IDChannel(commands.Cog):
                 await message.reply("請使用 `FID | 州別 | 遊戲暱稱` 格式，或使用 /add。", delete_after=20, mention_author=False)
                 return
             fid, state, nickname = parts
-            MemberStore().add(message.guild.id, row[0], fid, nickname, state)
-            await message.add_reaction("✅")
+            result = MemberStore().register(message.guild.id, row[0], fid, nickname, state, actor=message.author.id)
+            await message.add_reaction("✅" if result == "created" else "🕒")
+            if result in {"pending","already_pending"}:
+                await message.reply("此 FID 有待審核申請，請管理員至 /members 審核。", delete_after=20, mention_author=False)
         except (RosterError, sqlite3.Error) as exc:
             text = str(exc) if isinstance(exc, RosterError) else "暫時無法登記，請稍後重試。"
             await message.reply(text, delete_after=20, mention_author=False, allowed_mentions=discord.AllowedMentions.none())

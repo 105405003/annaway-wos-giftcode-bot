@@ -237,6 +237,36 @@ class TestRedemption(unittest.IsolatedAsyncioTestCase):
         await self.cog._process_queue_item(dict(giftcode="TEST",source="manual",operation_type="redemption",alliance_id=1,interaction=interaction))
         self.assertIn("Incomplete",progress.edit.call_args.kwargs["embed"].title)
 
+    async def test_new_attempt_failure_is_persisted_without_success_cache(self):
+        self.responses["10101"] = FakeResponse(200,"USER INFO ERROR",40020)
+        self.assertEqual(await self.cog.claim_giftcode_rewards_wos(10101,"TEST",expected_alliance_id=1),"STATE_MISMATCH")
+        self.assertEqual(self.gifts.execute("SELECT alliance_id,kid,status FROM gift_redemption_attempts WHERE fid=10101").fetchone(),(1,4534,"STATE_MISMATCH"))
+        self.assertIsNone(self.gifts.execute("SELECT status FROM user_giftcodes WHERE fid=10101").fetchone())
+
+    async def test_move_during_cooldown_rechecks_before_submit(self):
+        self.cog._redemption_not_before=self.ns["time"].monotonic()+100
+        async def move(*args,**kwargs):
+            self.users.execute("UPDATE users SET alliance='2',kid=5001 WHERE fid=10101")
+            self.users.commit()
+        with patch.object(asyncio,"sleep",side_effect=move):
+            result=await self.cog.claim_giftcode_rewards_wos(10101,"TEST",expected_alliance_id=1)
+        self.assertEqual(result,"MEMBER_NOT_IN_ALLIANCE")
+        self.assertEqual(self.calls,[])
+
+    async def test_targeted_retry_only_retries_confirmed_current_failures(self):
+        from utils.gift_dashboard import record_attempt
+        self.users.execute("ALTER TABLE users ADD COLUMN furnace_lv INTEGER DEFAULT 0")
+        self.users.commit()
+        self.gifts.execute("ALTER TABLE gift_codes ADD COLUMN date TEXT")
+        record_attempt(self.gifts,10101,"TEST",1,4534,"TIMEOUT_RETRY")
+        with sqlite3.connect("db/giftcode.sqlite") as disk:
+            self.gifts.backup(disk)
+        self.assertTrue(await self.cog.use_giftcode_for_alliance(1,"TEST",target_mode="retry",target_fids={10101,10102},expected_guild=101))
+        self.assertEqual([x["fid"] for x in self.calls],["10101"])
+        self.calls.clear()
+        self.assertFalse(await self.cog.use_giftcode_for_alliance(1,"TEST",target_mode="retry",target_fids={10101},expected_guild=202))
+        self.assertEqual(self.calls,[])
+
 class TestProtocol(unittest.TestCase):
     def test_known_response_codes(self):
         for msg, error, expected in [
