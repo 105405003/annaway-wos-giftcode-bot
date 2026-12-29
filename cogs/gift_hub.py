@@ -196,12 +196,18 @@ class GiftSession:
         view=GiftView(self)
         embed=discord.Embed(title=f"{clean(result['alliance']['name'])}｜兌換設定",description=f"自動兌換：{'已啟用' if result['auto'] else '已停用'}\n待補州別：{result['missing']} 人\n停用自動兌換不會取消已送出的請求。",color=COLOR)
         is_admin=full_admin(interaction)
+        from utils.progress_reports import ProgressStore, MODES
+        mode=ProgressStore(STORE).mode(self.guild,self.aid,self.scope(interaction))
+        embed.add_field(name="進度通知",value=MODES[mode]+"｜同一禮品碼持續更新原訊息；設定適用於後續通知。",inline=False)
         view.button("聯盟設定精靈","setup",0,style=discord.ButtonStyle.primary,disabled=not is_admin)
         if result["auto"]:
             view.button("停用自動兌換","disable",0,disabled=not is_admin,style=discord.ButtonStyle.danger)
         view.button("頻道與健康診斷","health",1)
         view.button("進階舊設定","advanced",1,disabled=not is_admin)
         view.button("返回中心","home",1)
+        view.button("改用頻道彙整","notify_shared",2,disabled=not is_admin or mode=="shared")
+        view.button("改用聯盟獨立","notify_individual",2,disabled=not is_admin or mode=="individual")
+        view.button("更新頻道進度","notify_publish",2,style=discord.ButtonStyle.primary,disabled=not is_admin or self.code is None)
         await respond(interaction,embed,view)
 
     async def confirm(self,interaction,store_mode):
@@ -319,6 +325,24 @@ class GiftView(discord.ui.View):
                 if s.aid is None:
                     raise RosterError("請先選擇聯盟。")
                 await open_alliance_setup(interaction,aid=s.aid)
+                return
+            elif action=="notify_publish":
+                if not full_admin(interaction) or s.code is None:
+                    raise RosterError("只有管理員可更新已選禮品碼的頻道通知。")
+                STORE.overview(s.guild,s.aid,s.code,allowed)
+                await interaction.response.defer(ephemeral=True)
+                if not full_admin(interaction) or s.scope(interaction)!=allowed:
+                    raise RosterError("管理權限已變更。")
+                from .progress_reporter import publish_progress
+                ok=await publish_progress(s.cog,s.guild,s.aid,s.code,force=True)
+                await notice(interaction,"已更新頻道進度；未送出遊戲兌換請求。" if ok else "通知未確認；請檢查頻道或既有訊息，未送出遊戲兌換請求。")
+                return
+            elif action in {"notify_shared","notify_individual"}:
+                if not full_admin(interaction):
+                    raise RosterError("只有管理員可修改通知模式。")
+                from utils.progress_reports import ProgressStore
+                ProgressStore(STORE).set_mode(s.guild,s.aid,action.removeprefix("notify_"),allowed)
+                await s.settings(interaction)
                 return
             elif action in {"settings","disable","advanced"}:
                 if action!="settings" and not full_admin(interaction):

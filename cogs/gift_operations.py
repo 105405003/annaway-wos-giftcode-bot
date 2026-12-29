@@ -83,6 +83,16 @@ class GiftOperations(commands.Cog):
         self.queue_store = QueueStore()
         self.restored_jobs = self.queue_store.recover()
         self._live_jobs = {}
+        # Notification references are separate from redemption claims and jobs.
+        self.progress_reporter = None
+        try:
+            from .progress_reporter import ProgressReporter
+            reporter=ProgressReporter(bot)
+            reporter.store.ensure()
+            self.progress_reporter=reporter
+            self.logger.info("GiftOps: Phase 10 durable progress reports enabled")
+        except Exception:
+            self.logger.warning("GiftOps: progress reports unavailable; legacy reporting retained")
         # API Setup
         self.api = GiftCodeAPI(bot)
 
@@ -295,7 +305,11 @@ class GiftOperations(commands.Cog):
                     self.logger.warning("GiftOps: queue result commit unavailable; retrying commit")
                     await asyncio.sleep(15)
             event_for_job(self,item,"finished",result)
-            if state=="attention":
+            reported=False
+            if getattr(self,"progress_reporter",None) is not None:
+                from .progress_reporter import publish_progress
+                reported=await publish_progress(self,item.get("expected_guild"),item.get("alliance_id"),item.get("giftcode"),force=True)
+            if state=="attention" and not reported:
                 try:
                     await self.notify_queue_attention(item,result)
                 except Exception:
@@ -725,6 +739,8 @@ class GiftOperations(commands.Cog):
                 self.auto_retry_redemption_loop.start()
                 self.logger.info("Started automatic recovery (UTC 00:00 and 12:00)")
             
+            if getattr(self,"progress_reporter",None) is not None:
+                self.logger.info("GiftOps: Phase 10 progress ready")
             self.logger.info("GiftOps Cog: on_ready setup finished successfully.")
 
         except sqlite3.Error as db_err:
@@ -3390,6 +3406,10 @@ class GiftOperations(commands.Cog):
             nonlocal status_message
             if channel is None:
                 return
+            if getattr(self,"progress_reporter",None) is not None:
+                from .progress_reporter import publish_progress
+                await publish_progress(self,guild_id,alliance_id,giftcode)
+                return
             try:
                 if status_message is None:
                     status_message = await channel.send(embed=embed)
@@ -3450,7 +3470,7 @@ class GiftOperations(commands.Cog):
                     desc += f"\n停止原因：{stop_reason}；尚未處理 {total-processed} 人。"
                 color = discord.Color.blue() if not final else (discord.Color.green() if failed == 0 and processed == total else discord.Color.orange())
                 return discord.Embed(title=title, description=desc, color=color)
-            if not quiet_progress:
+            if not quiet_progress or getattr(self,"progress_reporter",None) is not None:
                 await publish(summary())
             last_update = time.monotonic()
             for fid, nickname in members:
@@ -3483,7 +3503,7 @@ class GiftOperations(commands.Cog):
                         self.mark_code_invalid(giftcode)
                     stop_reason = status
                     break
-                if not quiet_progress and time.monotonic() - last_update >= 5:
+                if (not quiet_progress or getattr(self,"progress_reporter",None) is not None) and time.monotonic() - last_update >= 5:
                     await publish(summary())
                     last_update = time.monotonic()
             if success or already:
