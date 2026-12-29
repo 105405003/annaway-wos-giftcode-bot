@@ -22,7 +22,7 @@ REASONS = {
     "complete":"兌換批次完成", "incomplete":"批次未完全成功", "no_eligible":"無符合條件的成員",
     "auto_disabled":"自動兌換已停用", "scope_changed":"權限、名單或聯盟綁定已變更",
     "database_unavailable":"資料庫暫時無法讀取", "handler_error":"處理程序出錯",
-    "cancelled":"處理被取消", "unknown":"未分類"
+    "cancelled":"處理被取消", "review_required":"尚有成員需要核對", "unknown":"未分類"
 }
 KINDS = {"queued":"排程", "started":"開始", "finished":"結束", "error":"錯誤", "cancelled":"取消"}
 
@@ -255,6 +255,22 @@ class HealthStore:
                         counts[status if status in LABELS else "ERROR"]+=1
                         if updated and (latest is None or updated>latest):
                             latest=updated
+            durable=None
+            if table_exists(db,"annaway_jobs"):
+                durable=dict(db.execute("SELECT state,COUNT(*) FROM annaway_jobs WHERE guild_id=? AND alliance_id=? GROUP BY state",(guild,aid)))
+                durable["recent_attention"]=db.execute("SELECT id,reason FROM annaway_jobs WHERE guild_id=? AND alliance_id=? AND state='attention' ORDER BY id DESC LIMIT 5",(guild,aid)).fetchall()
+            unknown=0
+            if table_exists(db,"annaway_claims") and current:
+                fids=list(current)
+                for offset in range(0,len(fids),300):
+                    chunk=fids[offset:offset+300]
+                    qs=",".join("?" for _ in chunk)
+                    sql=f"SELECT COUNT(*) FROM annaway_claims WHERE fid IN ({qs}) AND status IN ('SENDING','OUTCOME_UNKNOWN')"
+                    params=list(chunk)
+                    if code is not None:
+                        sql+=" AND giftcode=?"
+                        params.append(code)
+                    unknown+=db.execute(sql,params).fetchone()[0]
             if table_exists(db,"ops_health_events"):
                 events=db.execute("SELECT at,kind,reason FROM ops_health_events WHERE guild_id=? AND alliance_id=? ORDER BY id DESC LIMIT 5",(guild,aid)).fetchall()
                 shared=db.execute("SELECT at,kind,reason FROM ops_health_events WHERE guild_id IS NULL AND alliance_id IS NULL ORDER BY id DESC LIMIT 1").fetchall()
@@ -265,7 +281,7 @@ class HealthStore:
             snapshot={"code":code,"validation":details["validation"],"total":len(filtered),
                       "counts":Counter(r["status"] for r in filtered)}
         return {"counts":counts,"current_known":len(current),"latest":latest,"journal_available":has_table,
-                "events":events,"shared":shared,"code":snapshot}
+                "events":events,"shared":shared,"code":snapshot,"durable":durable,"unknown":unknown}
 
     def save_channel(self,guild,aid,channel_id,purpose,allowed=None):
         """Explicit confirmed local channel setting; never writes shared settings."""
@@ -299,6 +315,10 @@ class HealthStore:
 def recommendations(config, observation, runtime, channels, state=None):
     """Evidence-based next steps, not a diagnosis from absence of records."""
     suggestions=[]
+    if observation.get("unknown"):
+        suggestions.append("有送出結果待確認紀錄；核對遊戲收件狀況，勿盲目重送。")
+    if observation.get("durable") and observation["durable"].get("attention"):
+        suggestions.append("有保留的待確認批次，可至系統／佇列查閱。")
     if not config["total"]:
         suggestions.append("聯盟沒有成員：先到成員中心完成登記。")
     elif state is not None and observation["current_known"]==0:

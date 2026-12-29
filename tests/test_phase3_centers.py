@@ -203,7 +203,10 @@ class QueueTests(DashboardFixture,unittest.IsolatedAsyncioTestCase):
         self.hub=load_hub()
         tree=ast.parse((ROOT/"cogs/gift_operations.py").read_text())
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="GiftOperations")
-        ns={"__package__":"cogs","sqlite3":sqlite3,"asyncio":asyncio,"datetime":datetime,"time":time}
+        from collections import deque
+        from utils.gift_redemption_v2 import SUCCESS_STATUSES
+        from utils.durable_redemption import QueueStore
+        ns={"__package__":"cogs","sqlite3":sqlite3,"asyncio":asyncio,"datetime":datetime,"time":time,"deque":deque,"SUCCESS_STATUSES":SUCCESS_STATUSES}
         for n in cls.body:
             if getattr(n,"name",None) in {"_process_queue_item","add_to_validation_queue"}:
                 exec(compile(ast.Module(body=[n],type_ignores=[]),"gift_operations.py","exec"),ns)
@@ -213,7 +216,7 @@ class QueueTests(DashboardFixture,unittest.IsolatedAsyncioTestCase):
         self.cog=types.SimpleNamespace(logger=logging.getLogger("queue-test"),alliance_cursor=self.db.cursor(),cursor=self.gdb.cursor(),
             bot=types.SimpleNamespace(get_guild=lambda gid:types.SimpleNamespace(get_member=lambda uid:self.member)),
             use_giftcode_for_alliance=AsyncMock(return_value=True),
-            validation_queue_lock=asyncio.Lock(),validation_queue=[],active_queue_item=None,
+            queue_store=QueueStore(),_live_jobs={},validation_queue_lock=asyncio.Lock(),validation_queue=[],active_queue_item=None,
             validation_queue_task=types.SimpleNamespace(done=lambda:False))
         for name in ("_process_queue_item","add_to_validation_queue"):
             setattr(self.cog,name,types.MethodType(ns[name],self.cog))
@@ -232,9 +235,22 @@ class QueueTests(DashboardFixture,unittest.IsolatedAsyncioTestCase):
             await self.cog._process_queue_item(item)
             self.cog.use_giftcode_for_alliance.assert_not_awaited()
 
+    async def test_restored_manual_actor_and_confirmed_fids(self):
+        item=dict(giftcode="TEST",source="dashboard",operation_type="dashboard_redemption",alliance_id=1,
+                  expected_guild=101,actor_id=7,interaction=None,target_mode="new",target_fids=[301,303],resumed=True)
+        with patch.dict(sys.modules,{"cogs.member_hub":self.hub}):
+            await self.cog._process_queue_item(item)
+            self.assertEqual(self.cog.use_giftcode_for_alliance.await_args.kwargs["target_fids"],{301,303})
+            self.assertEqual(self.cog.use_giftcode_for_alliance.await_args.kwargs["target_mode"],"recover")
+            self.cog.use_giftcode_for_alliance.reset_mock()
+            self.member.role="ordinary"
+            await self.cog._process_queue_item(item)
+            self.cog.use_giftcode_for_alliance.assert_not_awaited()
+
     async def test_queue_deduplicates_active_and_waiting(self):
         self.assertTrue(await self.cog.add_to_validation_queue("TEST","dash",operation_type="dashboard_redemption",alliance_id=1,target_mode="retry",target_fids={301},expected_guild=101))
         self.assertFalse(await self.cog.add_to_validation_queue("TEST","auto",operation_type="redemption",alliance_id=1))
         self.cog.active_queue_item=self.cog.validation_queue.pop()
+        self.cog.queue_store.start(self.cog.active_queue_item["job_id"])
         self.assertFalse(await self.cog.add_to_validation_queue("TEST","dash",operation_type="dashboard_redemption",alliance_id=1))
         self.assertTrue(await self.cog.add_to_validation_queue("TEST","dash",operation_type="dashboard_redemption",alliance_id=2))

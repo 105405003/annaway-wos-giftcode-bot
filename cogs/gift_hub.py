@@ -180,6 +180,8 @@ class GiftSession:
         view.button("清除州別","state_clear",1,disabled=self.state_filter is None)
         view.button("上一頁","dprev",1,disabled=self.dpage==0)
         view.button("下一頁","dnext",1,disabled=self.dpage+1>=pages)
+        if any(r["status"]=="OUTCOME_UNKNOWN" for r in details):
+            view.button("人工核對結果","reconcile",2,disabled=not full_admin(interaction))
         view.button("返回中心","home",2)
         embed.set_footer(text=f"{self.dpage+1}/{pages} 頁")
         await respond(interaction,embed,view)
@@ -281,6 +283,11 @@ class GiftView(discord.ui.View):
             elif action in {"new","retry"}:
                 await s.confirm(interaction,action)
                 return
+            elif action=="reconcile":
+                if not full_admin(interaction):
+                    raise RosterError("只有管理員可以核對送出結果。")
+                await interaction.response.send_modal(ReconcileModal(s))
+                return
             elif action=="state_filter":
                 await interaction.response.send_modal(StateFilterModal(s))
                 return
@@ -352,6 +359,34 @@ class StateFilterModal(discord.ui.Modal):
             await self.session.details(interaction)
         except (RosterError,sqlite3.Error) as exc:
             await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請重新整理。")
+
+
+class ReconcileModal(discord.ui.Modal):
+    def __init__(self,session):
+        super().__init__(title="人工核對兌換結果",custom_id=PREFIX+"reconcile:"+secrets.token_hex(8),timeout=300)
+        self.session=session
+        self.aid,self.code=session.aid,session.code
+        self.fid=discord.ui.TextInput(label="待確認成員 FID",placeholder="請對照遊戲本人帳號",max_length=24)
+        self.result=discord.ui.TextInput(label="已確認遊戲結果後，輸入確認已領或確認未領",placeholder="不確定時請取消，勿猜測。",max_length=10)
+        self.add_item(self.fid)
+        self.add_item(self.result)
+
+    async def on_submit(self,interaction):
+        s=self.session
+        try:
+            allowed=s.scope(interaction)
+            if not full_admin(interaction) or (s.aid,s.code)!=(self.aid,self.code):
+                raise RosterError("權限或選定範圍已改變，請重新開始。")
+            from utils.member_management_v2 import positive
+            from utils.durable_redemption import reconcile_unknown
+            fid=positive(self.fid.value,"FID")
+            outcome=self.result.value.strip()
+            if outcome not in {"確認已領","確認未領"}:
+                raise RosterError("請先在遊戲確認，再輸入完整確認文字。")
+            reconcile_unknown(STORE,s.guild,self.aid,self.code,fid,interaction.user.id,outcome=="確認已領",allowed)
+            await notice(interaction,"已保留人工核對紀錄。"+("已標記已領，不再送出。" if outcome=="確認已領" else "已解除保護，可由暫時失敗重試或下一次自動補兌換處理。此操作本身不送出請求。"))
+        except (RosterError,sqlite3.Error) as exc:
+            await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請稍後再試。")
 
 
 class AddCodeModal(discord.ui.Modal):

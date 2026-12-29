@@ -171,20 +171,26 @@ class HealthRuntimeTests(HealthFixture,unittest.IsolatedAsyncioTestCase):
         tree=ast.parse((ROOT/"cogs/gift_operations.py").read_text())
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="GiftOperations")
         node=next(n for n in cls.body if getattr(n,"name",None)=="process_validation_queue")
-        ns={"asyncio":asyncio,"time":time}
+        from collections import deque
+        from utils.durable_redemption import QueueStore
+        ns={"asyncio":asyncio,"time":time,"deque":deque,"sqlite3":sqlite3}
         exec(compile(ast.Module(body=[node],type_ignores=[]),"gift_operations.py","exec"),ns)
         cog=self.cog()
         cog.logger=logging.getLogger("health-test")
         cog.validation_in_progress=False
         from collections import deque
-        cog.validation_queue=deque([{"giftcode":"SECRET_NOT_STORED","operation_type":"redemption","alliance_id":1,"expected_guild":101}])
-        cog._process_queue_item=AsyncMock(return_value="incomplete")
+        cog.queue_store=QueueStore()
+        cog.queue_store.enqueue({"giftcode":"SECRET_NOT_STORED","operation_type":"redemption","alliance_id":1,"expected_guild":101})
+        cog._live_jobs={}
+        cog.bot.wait_until_ready=AsyncMock()
+        cog._process_queue_item=AsyncMock(return_value="review_required")
+        cog.notify_queue_attention=AsyncMock()
         with sqlite3.connect("db/alliance.sqlite") as db:
             cog.alliance_cursor=db.cursor()
             with patch("asyncio.sleep",new=AsyncMock()):
                 await ns["process_validation_queue"](cog)
         obs=self.health.observation(101,1)
-        self.assertEqual([x[2] for x in obs["events"]],["incomplete","started"])
+        self.assertEqual([x[2] for x in obs["events"]],["review_required","started"])
         with sqlite3.connect("db/giftcode.sqlite") as conn:
             self.assertNotIn("SECRET_NOT_STORED",str(conn.execute("SELECT * FROM ops_health_events").fetchall()))
 

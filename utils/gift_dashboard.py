@@ -16,7 +16,7 @@ LABELS = {
     "USAGE_LIMIT":"兌換額度用完", "TOO_SMALL_SPEND_MORE":"熔爐等級不足",
     "TOO_POOR_SPEND_MORE":"儲值條件不足", "TOO_POOR_SPEND_MORE_VIP":"VIP 條件不足",
     "UNKNOWN_API_RESPONSE":"未知 API 回應", "ERROR":"其他錯誤", "NO_LONGER_ELIGIBLE":"條件已變更，略過",
-    "LEGACY_REVIEW":"舊紀錄待確認", "LOGIN_EXPIRED_MID_PROCESS":"登入狀態異常"
+    "OUTCOME_UNKNOWN":"送出結果待確認（禁止自動重送）", "LEGACY_REVIEW":"舊紀錄待確認", "LOGIN_EXPIRED_MID_PROCESS":"登入狀態異常"
 }
 
 
@@ -97,6 +97,8 @@ class GiftDashboardStore:
             fids=[r["fid"] for r in rows]
             attempts={}
             has_attempts=table_exists(conn,"gift_redemption_attempts")
+            has_fence=table_exists(conn,"annaway_claims")
+            fences={}
             for index in range(0,len(fids),300):
                 chunk=fids[index:index+300]
                 placeholders=",".join("?"*len(chunk))
@@ -113,6 +115,12 @@ class GiftDashboardStore:
                     for fid,kid,status,updated in conn.execute(f"SELECT fid,kid,status,updated_at FROM gift_redemption_attempts "
                         f"WHERE giftcode=? AND alliance_id=? AND fid IN ({placeholders})",(code,aid,*chunk)):
                         attempts[(fid,kid)]=(status,updated)
+                if has_fence:
+                    for fid,status in conn.execute(f"SELECT fid,status FROM annaway_claims WHERE giftcode=? AND fid IN ({placeholders})",(code,*chunk)):
+                        if status in SUCCESS_STATUSES:
+                            cached[fid]=status
+                        elif status in {"SENDING","OUTCOME_UNKNOWN"}:
+                            fences[fid]="OUTCOME_UNKNOWN"
             by_state=defaultdict(Counter)
             details=[]
             last=None
@@ -120,6 +128,8 @@ class GiftDashboardStore:
             for r in rows:
                 state=normalize_state(r["kid"]) if state_valid(r["kid"]) else None
                 status=classify_member(r,cached.get(r["fid"]),statuses)
+                if status not in SUCCESS_STATUSES and r["fid"] in fences:
+                    status=fences[r["fid"]]
                 updated=attempts.get((r["fid"],state),(None,None))[1]
                 if updated and (last is None or updated>last):
                     last=updated

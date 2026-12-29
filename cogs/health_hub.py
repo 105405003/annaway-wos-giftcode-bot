@@ -175,11 +175,19 @@ class HealthSession:
                 ready="已就緒" if runtime["bot_ready"] else "未就緒" if runtime["bot_ready"] is not None else "未知"
                 embed.add_field(name="Discord 連線",value=f"{ready}｜Gateway 延遲 {latency}\n本模組啟用時間：{duration(runtime['uptime'])}",inline=False)
                 embed.add_field(name="目前聯盟佇列",value=f"等待 {runtime['waiting']} 批｜執行 {'1 批' if runtime['active'] else '0 批'}\n最久等待：{duration(runtime['oldest_wait']) if runtime['waiting'] else '—'}｜目前執行：{duration(runtime['active_age']) if runtime['active'] else '—'}",inline=False)
+                durable=obs.get("durable")
+                if durable is not None:
+                    embed.add_field(name="持久化工作",value=f"待執行 {durable.get('queued',0)}｜執行中 {durable.get('running',0)}｜保留待確認 {durable.get('attention',0)}\n重啟後接續處理；歷史待確認保留供查閱。",inline=False)
+                    lines=[f"#{jid} · {REASONS.get(reason,'需確認')}" for jid,reason in durable.get("recent_attention",[])]
+                    if lines:
+                        embed.add_field(name="近期待確認批次（不限州別）",value="\n".join(lines),inline=False)
+                if obs.get("unknown"):
+                    embed.add_field(name="送出結果不明",value=f"{obs['unknown']} 筆 FID × 禮品碼紀錄已鎖定，請由管理員核對遊戲結果。",inline=False)
                 worker="執行中" if runtime["worker"] else "閒置／未啟動"
                 if runtime["waiting"] and not runtime["worker"]:
                     worker="⚠️ 有待處理工作但處理器未執行"
                 embed.add_field(name="共用處理器",value=f"{worker}\n共用 API 冷卻：{duration(runtime['cooldown'])}",inline=False)
-                for key,label in (("validation","定期驗證"),("recovery","自動恢復")):
+                for key,label in (("validation","定期驗證"),("recovery","自動恢復（台灣 08:00／20:00）")):
                     task=runtime[key]
                     next_at=task["next"]
                     timing=next_at.astimezone(TZ).strftime("%m/%d %H:%M") if next_at else "未知"

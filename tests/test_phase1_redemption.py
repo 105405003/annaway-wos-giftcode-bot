@@ -189,13 +189,14 @@ class TestRedemption(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.gifts.execute("SELECT validation_status FROM gift_codes WHERE giftcode='TEST'").fetchone()[0],"validated")
         self.assertEqual(self.users.execute("SELECT kid FROM users WHERE fid=10101").fetchone()[0],4534)
 
-    async def test_success_cache_only_and_revalidation_is_live(self):
+    async def test_success_cache_blocks_even_revalidation(self):
         self.gifts.execute("INSERT INTO user_giftcodes VALUES(10101,'TEST','TIME_ERROR')")
+        self.gifts.commit()
         self.assertEqual(await self.cog.claim_giftcode_rewards_wos(10101,"TEST"),"SUCCESS")
         self.assertEqual(await self.cog.claim_giftcode_rewards_wos(10101,"TEST"),"SUCCESS")
         self.assertEqual(len(self.calls),1)
         self.assertEqual(await self.cog.claim_giftcode_rewards_wos(10101,"TEST",skip_cache=True),"SUCCESS")
-        self.assertEqual(len(self.calls),2)
+        self.assertEqual(len(self.calls),1)
 
     async def test_rate_limit_retry_bounded(self):
         self.responses["10101"] = FakeResponse(429,headers={"Retry-After":"120"})
