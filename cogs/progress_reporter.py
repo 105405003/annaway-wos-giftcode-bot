@@ -19,7 +19,11 @@ def render(data,individual=False):
     title="禮品碼｜聯盟進度" if individual else "禮品碼｜共用頻道進度"
     embed=discord.Embed(title=title,color=color,timestamp=datetime.now(timezone.utc))
     pct=f"{held/total:.1%}" if total else "—"
-    embed.description=f"**{safe(data['code'])}**\n已領取 **{held}/{total}**（{pct}）｜聯盟 {data['complete']}/{len(data['rows'])} 全員已領"
+    populated=[r for r in data["rows"] if r["total"]>0]
+    empty=len(data["rows"])-len(populated)
+    embed.description=f"**{safe(data['code'])}**\n已領取 **{held}/{total}**（{pct}）\n有成員聯盟 {data['complete']}/{len(populated)} 全員已領｜空聯盟 {empty}"
+    if not populated:
+        embed.description+="\n尚無成員可統計。"
     if data["validation"]!="validated":
         embed.description+="\n此碼未驗證或已無效；僅顯示本機歷史。"
     if q["available"]:
@@ -29,8 +33,9 @@ def render(data,individual=False):
     if q["unreadable"]:
         queue+="\n部分工作資料不可讀。"
     embed.add_field(name="工作佇列",value=queue,inline=False)
-    embed.add_field(name="尚未全員領取的原因",value=f"無紀錄 {data['new']}｜暫時失敗 {data['retry']}｜待補州 {data['missing_unheld']}｜其他 {data['other']}（結果不明 {data['unknown']}）",inline=False)
-    rows=sorted(data["rows"],key=lambda r:(r["complete"],str(r["name"] or "").casefold(),r["aid"]))
+    if any(data[k] for k in ("new","retry","missing_unheld","other","unknown")):
+        embed.add_field(name="尚未全員領取的原因",value=f"無紀錄 {data['new']}｜暫時失敗 {data['retry']}｜待補州 {data['missing_unheld']}｜其他 {data['other']}（結果不明 {data['unknown']}）",inline=False)
+    rows=sorted(populated,key=lambda r:(r["complete"],str(r["name"] or "").casefold(),r["aid"]))
     lines=[]
     for r in rows[:20]:
         status="✅" if r["complete"] else ("🔄" if r["running"] else ("⏳" if r["queued"] else "○"))
@@ -39,7 +44,10 @@ def render(data,individual=False):
         embed.add_field(name="聯盟進度" if i==0 else "聯盟進度（續）",value="\n".join(lines[i:i+8]),inline=False)
     if len(rows)>20:
         embed.add_field(name="更多聯盟",value=f"另有 {len(rows)-20} 個聯盟，請到 /gifts 查閱完整名單。",inline=False)
-    embed.set_footer(text="依目前綁定及名單統計；已領不等於本次新成功。空佇列不等於人人已領。")
+    if empty:
+        names=[safe(r["name"],25) for r in data["rows"] if r["total"]==0]
+        embed.add_field(name=f"尚無成員的聯盟（{empty}）",value="、".join(names[:20])[:950]+(f" 等 {empty} 個" if empty>20 else ""),inline=False)
+    embed.set_footer(text="目前名單；已領不等於本次新成功。空佇列不等於人人已領。")
     return embed
 
 class ProgressReporter:

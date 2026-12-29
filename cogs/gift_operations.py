@@ -83,6 +83,16 @@ class GiftOperations(commands.Cog):
         self.queue_store = QueueStore()
         self.restored_jobs = self.queue_store.recover()
         self._live_jobs = {}
+        # Phase 11 telemetry is additive and cannot block the redemption worker.
+        self.monitor_store=None
+        try:
+            from utils.system_monitor import MonitorStore
+            monitor=MonitorStore()
+            monitor.ensure()
+            monitor.recover()
+            self.monitor_store=monitor
+        except Exception:
+            self.logger.warning("GiftOps: Phase 11 telemetry unavailable; redemption unchanged")
         # Notification references are separate from redemption claims and jobs.
         self.progress_reporter = None
         try:
@@ -741,6 +751,10 @@ class GiftOperations(commands.Cog):
             
             if getattr(self,"progress_reporter",None) is not None:
                 self.logger.info("GiftOps: Phase 10 progress ready")
+            if getattr(self,"monitor_store",None) is not None:
+                if not self.system_monitor_loop.is_running():
+                    self.system_monitor_loop.start()
+                self.logger.info("GiftOps: Phase 11 monitoring ready")
             self.logger.info("GiftOps Cog: on_ready setup finished successfully.")
 
         except sqlite3.Error as db_err:
@@ -801,7 +815,10 @@ class GiftOperations(commands.Cog):
             self.logger.info(f"{log_timestamp} GiftOps: [on_message] Detected potential code '{giftcode}' in channel {message.channel.id} (Msg ID: {message.id})")
 
             # Add to validation queue
-            await self.add_to_validation_queue(giftcode, "global_channel" if global_intake else "channel", message, message.channel)
+            queued=await self.add_to_validation_queue(giftcode, "global_channel" if global_intake else "channel", message, message.channel)
+            if getattr(self,"monitor_store",None) is not None:
+                from utils.system_monitor import intake_event
+                intake_event(self,message.guild.id,message.channel.id,queued)
 
         except Exception as e:
             self.logger.exception(f"GiftOps: UNEXPECTED Error in on_message handler: {str(e)}")
@@ -1492,6 +1509,10 @@ class GiftOperations(commands.Cog):
         loop_start_time = datetime.now()
         self.logger.info(f"\nGiftOps: periodic_validation_loop running at {loop_start_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
+        from utils.system_monitor import begin_run,end_run
+        run_id=begin_run(self,"validation","scheduled")
+        run_result="interrupted"
+        partial=False
         try:
             # Check if we need to run daily cleanup (once per day)
             current_date = loop_start_time.date()
@@ -1512,6 +1533,7 @@ class GiftOperations(commands.Cog):
                 
                 if not codes_to_check:
                     self.logger.info("GiftOps: No codes need periodic validation.")
+                    run_result="idle"
                     return
                 
                 self.logger.info(f"GiftOps: Found {len(codes_to_check)} codes to validate periodically.")
@@ -1520,6 +1542,7 @@ class GiftOperations(commands.Cog):
                 test_fid, fid_source = await self.get_validation_fid()
                 if test_fid is None:
                     self.logger.warning("GiftOps: no eligible member with known state; validation deferred")
+                    run_result="deferred"
                     return
                 self.logger.info(f"GiftOps: Using {fid_source} FID {test_fid} for periodic validation.")
                 
@@ -1586,6 +1609,7 @@ class GiftOperations(commands.Cog):
                                     asyncio.create_task(self.api.add_giftcode(giftcode))
                         
                         else:
+                            partial=True
                             self.logger.info(f"GiftOps: Code '{giftcode}' returned status '{status}' during periodic validation.")
                             
                             # Extra delay for CAPTCHA_TOO_FREQUENT errors
@@ -1598,18 +1622,23 @@ class GiftOperations(commands.Cog):
                         await asyncio.sleep(random.uniform(30.0, 60.0))
                         
                     except Exception as e:
+                        partial=True
                         self.logger.exception(f"Error validating code '{giftcode}' during periodic check: {e}")
                         await asyncio.sleep(5) # Longer wait on error
                 
                 self.logger.info(f"GiftOps: Periodic validation complete. Checked: {codes_checked}, Invalidated: {codes_invalidated}, Still valid: {codes_still_valid}")
             
+            run_result="partial" if partial else "completed"
             loop_end_time = datetime.now()
             self.logger.info(f"GiftOps: periodic_validation_loop finished at {loop_end_time.strftime('%Y-%m-%d %H:%M:%S')}. Duration: {loop_end_time - loop_start_time}\n")
 
         except Exception as e:
+            run_result="failed"
             self.logger.exception(f"GiftOps: Error in periodic_validation_loop: {str(e)}")
             # Wait before next attempt to avoid rapid error loops
             await asyncio.sleep(60)
+        finally:
+            end_run(self,run_id,run_result)
 
     @periodic_validation_loop.before_loop
     async def before_periodic_validation_loop(self):
@@ -1620,9 +1649,16 @@ class GiftOperations(commands.Cog):
     @tasks.loop(time=[utc_clock_time(0,tzinfo=timezone.utc),utc_clock_time(12,tzinfo=timezone.utc)])
     async def auto_retry_redemption_loop(self):
         """Only first attempts and explicitly transient outcomes for enabled alliances."""
+        await self._run_recovery("scheduled")
+
+    async def _run_recovery(self,trigger):
         from utils.gift_dashboard import GiftDashboardStore
         from utils.member_management_v2 import RosterError
+        from utils.system_monitor import begin_run,end_run
         store=GiftDashboardStore()
+        run_id=begin_run(self,"recovery",trigger)
+        run_result="interrupted"
+        eligible_found=False
         try:
             codes=[r["code"] for r in store.codes() if r["validation"]=="validated"]
             alliances=self.cursor.execute("SELECT alliance_id FROM giftcodecontrol WHERE status=1").fetchall()
@@ -1634,18 +1670,38 @@ class GiftOperations(commands.Cog):
                     try:
                         fids=store.eligible(binding[0],aid,code,"recover")
                         if fids:
+                            eligible_found=True
                             await self.add_to_validation_queue(code,"auto-recovery",operation_type="recovery",alliance_id=aid,
                                 target_mode="recover",target_fids=fids,expected_guild=binding[0])
                     except RosterError:
                         continue
+            run_result="completed" if eligible_found else "idle"
         except sqlite3.Error:
+            run_result="failed"
             self.logger.exception("GiftOps: recovery queue database unavailable")
+        except Exception:
+            run_result="failed"
+            raise
+        finally:
+            end_run(self,run_id,run_result)
 
     @auto_retry_redemption_loop.before_loop
     async def before_auto_retry_loop(self):
         """At startup catch up once, then use Discord's absolute UTC schedule."""
         await self.bot.wait_until_ready()
-        await self.auto_retry_redemption_loop()
+        await self._run_recovery("startup")
+
+    @tasks.loop(minutes=15)
+    async def system_monitor_loop(self):
+        from .system_monitor_hub import send_alerts
+        try:
+            await send_alerts(self)
+        except Exception:
+            self.logger.warning("GiftOps: monitoring inspection unavailable")
+
+    @system_monitor_loop.before_loop
+    async def before_system_monitor(self):
+        await self.bot.wait_until_ready()
 
     async def manual_retry_check(self, interaction: discord.Interaction = None):
         """手動觸發重試檢查（可由管理員調用）"""
@@ -1660,7 +1716,7 @@ class GiftOperations(commands.Cog):
             self.logger.info("[手動重試] 管理員觸發手動重試檢查")
             
             # 執行與自動循環相同的邏輯
-            await self.auto_retry_redemption_loop()
+            await self._run_recovery("manual")
             
             if interaction:
                 await interaction.followup.send("✅ 手動重試檢查完成！", ephemeral=True)

@@ -68,8 +68,8 @@ class OpsSession:
         self.code=data["code"]
         rows=data["rows"]
         shown=filter_alliances(rows,self.filter)
-        # Sort incomplete, disabled and empty alliances first without hiding any.
-        shown.sort(key=lambda r:(r["complete"],r["auto"],r["name"].casefold() if r["name"] else "",r["aid"]))
+        # Prioritize populated incomplete alliances; keep empty alliances visible at the end.
+        shown.sort(key=lambda r:(r["total"]==0,r["complete"],r["auto"],r["name"].casefold() if r["name"] else "",r["aid"]))
         page,self.page,pages=page_slice(shown,self.page,5)
         view=OpsView(self)
         embed=discord.Embed(title="聯盟營運總覽",color=COLOR,
@@ -78,7 +78,7 @@ class OpsSession:
             held,total=data["held"],data["total"]
             pct=f"{held/total:.1%}" if total else "—"
             embed.add_field(name=f"{clean(self.code,50)}｜{VALIDATION.get(data['validation'],'未知')}",
-                value=f"已領 {held}/{total} · {pct}\n全員已領聯盟 {data['complete']}/{len(rows)}（空聯盟不計完成）\n"
+                value=f"已領 {held}/{total} · {pct}\n有成員聯盟 {data['complete']}/{sum(r['total']>0 for r in rows)} 全員已領｜空聯盟 {sum(r['total']==0 for r in rows)}\n"
                       f"無紀錄 {data['new']}｜暫時失敗 {data['retry']}｜未領待補州 {data['missing_unheld']}｜其他待確認 {data['other']}",
                 inline=False)
             if data["validation"]!="validated":
@@ -109,7 +109,7 @@ class OpsSession:
                 for row in codes if isinstance(row["code"],str) and 0<len(row["code"])<=100],"code",0)
         if page:
             view.select("選擇聯盟管理",[
-                discord.SelectOption(label=clean(row["name"],100)[:100],value=str(row["aid"]),description=(f"{row['held']}/{row['total']} 已領" if row["held"] is not None else f"{row['total']} 人")) for row in page],"alliance",1)
+                discord.SelectOption(label=clean(row["name"],100)[:100],value=str(row["aid"]),description=("尚無成員" if not row["total"] else (f"{row['held']}/{row['total']} 已領" if row["held"] is not None else f"{row['total']} 人"))) for row in page],"alliance",1)
         view.select("篩選聯盟",[discord.SelectOption(label=label,value=key,default=self.filter==key) for key,label in FILTERS.items()],"filter",2)
         view.button("聯盟◀","prev",3,disabled=self.page==0)
         view.button("聯盟▶","next",3,disabled=self.page+1>=pages)
@@ -119,6 +119,7 @@ class OpsSession:
         view.button("任務中心","jobs",4,style=discord.ButtonStyle.primary)
         view.button("篩選州別","state",4)
         view.button("清除州別","clear_state",4,disabled=self.state is None)
+        view.button("系統監控","monitor",4)
         view.button("返回設定","back",4)
         embed.set_footer(text=f"{FILTERS[self.filter]} · 聯盟 {self.page+1}/{pages} 頁 · 碼庫 {self.code_page+1}/{code_pages} 頁｜本機資料；非即時遊戲狀態")
         await respond(interaction,embed,view)
@@ -199,6 +200,10 @@ class OpsView(discord.ui.View):
             async with s.lock:
                 if action=="back":
                     await interaction.client.get_cog("Alliance")._show_settings_menu(interaction,from_button=True)
+                    return
+                if action=="monitor":
+                    from .system_monitor_hub import open_monitor_hub
+                    await open_monitor_hub(s.cog,interaction)
                     return
                 if action=="alliance":
                     try:

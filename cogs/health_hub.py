@@ -213,6 +213,7 @@ class HealthSession:
             view.button("成員中心","members",3)
             view.button("禮品碼中心","gifts",3)
             view.button("聯盟總覽","ops",3)
+            view.button("系統監控","monitor",3)
             view.button("診斷摘要","report",4)
             embed.set_footer(text="僅觀測現有資料；未執行即時遊戲 API 探測。")
         if status:
@@ -292,6 +293,10 @@ class HealthView(discord.ui.View):
             allowed=s.scope(interaction)
             if action=="back":
                 await interaction.client.get_cog("Alliance")._show_settings_menu(interaction,from_button=True)
+                return
+            if action=="monitor":
+                from .system_monitor_hub import open_monitor_hub
+                await open_monitor_hub(s.cog,interaction)
                 return
             if action=="alliance":
                 aid=int(value)
