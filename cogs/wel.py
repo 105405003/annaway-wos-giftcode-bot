@@ -31,22 +31,12 @@ class GNCommands(commands.Cog):
                     auto_result = cursor.fetchone()
                     auto_value = auto_result[0] if auto_result else 1
                     
-                    # Check OCR initialization status
-                    ocr_status = "❌"
-                    ocr_details = _('not_initialized', 'BOT_STATUS')
-                    try:
-                        gift_operations_cog = self.bot.get_cog('GiftOperations')
-                        if gift_operations_cog and hasattr(gift_operations_cog, 'captcha_solver'):
-                            if gift_operations_cog.captcha_solver and gift_operations_cog.captcha_solver.is_initialized:
-                                ocr_status = "✅"
-                                ocr_details = _('ocr_ready', 'BOT_STATUS')
-                            else:
-                                ocr_details = _('solver_not_initialized', 'BOT_STATUS')
-                        else:
-                            ocr_details = _('gift_operations_cog_not_found', 'BOT_STATUS')
-                    except Exception as e:
-                        ocr_details = f"{_('error_checking_ocr', 'BOT_STATUS')}: {str(e)[:30]}..."
-                    
+                    # State-aware redemption no longer initializes CAPTCHA/OCR.
+                    gift_operations_cog = self.bot.get_cog("GiftOperations")
+                    core_status = "✅" if gift_operations_cog else "❌"
+                    core_details = ("新版禮品碼兌換核心已載入（尚未驗證官方 API）" if gift_operations_cog
+                                    else _("gift_operations_cog_not_found", "BOT_STATUS"))
+
                     status_embed = discord.Embed(
                         title=_('bot_successfully_activated', 'BOT_STATUS'),
                         description=(
@@ -56,7 +46,7 @@ class GNCommands(commands.Cog):
                             f"✅ {_('database_connections_established', 'BOT_STATUS')}\n"
                             f"✅ {_('command_systems_initialized', 'BOT_STATUS')}\n"
                             f"{'✅' if auto_value == 1 else '❌'} {_('alliance_control_messages', 'BOT_STATUS')}\n"
-                            f"{ocr_status} {ocr_details}\n"
+                            f"{core_status} {core_details}\n"
                             f"{_('status_separator', 'BOT_STATUS')}\n"
                         ),
                         color=discord.Color.green()

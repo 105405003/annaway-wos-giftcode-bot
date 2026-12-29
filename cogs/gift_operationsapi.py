@@ -556,15 +556,15 @@ class GiftCodeAPI:
                 self.logger.info("No codes to validate")
                 return
             
-            test_fid = "244886619" # Default fallback
-            try:
-                gift_operations = self.bot.get_cog('GiftOperations')
-                if gift_operations and hasattr(gift_operations, 'get_test_fid'):
-                    test_fid = gift_operations.get_test_fid()
-                    self.logger.info(f"Using configured test FID: {test_fid}")
-            except Exception as e:
-                self.logger.warning(f"Error getting test FID: {e}. Using default: {test_fid}")
-            
+            gift_operations = self.bot.get_cog('GiftOperations')
+            if not gift_operations:
+                self.logger.warning("GiftOperations unavailable; postponing code validation")
+                return
+            test_fid, source = await gift_operations.get_validation_fid()
+            if test_fid is None:
+                self.logger.warning("No enrolled member with known state; postponing code validation")
+                return
+           
             self.logger.info(f"Validating {len(codes)} stored gift codes")
             validated_count = 0
             invalid_count = 0
@@ -574,7 +574,7 @@ class GiftCodeAPI:
                 try:
                     gift_operations = self.bot.get_cog('GiftOperations')
                     if gift_operations:
-                        status = await gift_operations.claim_giftcode_rewards_wos(test_fid, code)
+                        status = await gift_operations.claim_giftcode_rewards_wos(test_fid, code, skip_cache=True)
                         
                         if status in ["TIME_ERROR", "CDK_NOT_FOUND", "USAGE_LIMIT"]:
                             exists_in_api = await self.check_giftcode(code)
@@ -586,10 +586,12 @@ class GiftCodeAPI:
                                 self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (code,))
                                 await self._safe_commit(self.conn, "mark code invalid")
                             invalid_count += 1
-                        else:
+                        elif status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE", "TOO_SMALL_SPEND_MORE", "TOO_POOR_SPEND_MORE"]:
                             validated_count += 1
+                        else:
+                            self.logger.info("Code validation inconclusive (%s); retaining status", status)
                         
-                        await asyncio.sleep(random.uniform(2.0, 3.0))
+                        await asyncio.sleep(60)
                     else:
                         self.logger.error("GiftOperations cog not found!")
                         break

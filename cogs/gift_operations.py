@@ -21,12 +21,12 @@ import logging.handlers
 from .alliance_member_operations import AllianceSelectView
 from .alliance import PaginatedChannelView
 from .gift_operationsapi import GiftCodeAPI
-from .gift_captchasolver import GiftCaptchaSolver
-from .two_captcha_service import TwoCaptchaService
 from collections import deque
 from i18n_manager import i18n, _
 from utils.permissions import requires_annaway_role, check_permission, check_guild_context
 from utils.wos_api_headers import wos_giftcode_api_post_headers
+from utils.gift_redemption_v2 import (SUCCESS_STATUSES, INVALID_CODE_STATUSES, RETRYABLE_STATUSES, normalize_state, classify_response, retry_after_seconds, fill_missing_member_states)
+from contextlib import closing
 
 class GiftOperations(commands.Cog):
     def __init__(self, bot):
@@ -132,22 +132,14 @@ class GiftOperations(commands.Cog):
             pass
 
         # WOS API URLs and Key
-        self.wos_player_info_url = "https://wos-giftcode-api.centurygame.com/api/player"
         self.wos_giftcode_url = "https://wos-giftcode-api.centurygame.com/api/gift_code"
-        self.wos_captcha_url = "https://wos-giftcode-api.centurygame.com/api/captcha"
         self.wos_encrypt_key = "tB87#kPtkxqOS2"
         self.wos_api_headers = wos_giftcode_api_post_headers()
 
         # Retry Configuration for Requests
-        self.retry_config = Retry(
-            total=10,
-            backoff_factor=0.5,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["POST", "GET"]
-        )
+        self.retry_config = Retry(total=0)
 
         # Initialization of Locks and Cooldowns
-        self.captcha_solver = None
         self._validation_lock = asyncio.Lock()
         self.last_validation_attempt_time = 0
         self.validation_cooldown = 5
@@ -158,82 +150,18 @@ class GiftOperations(commands.Cog):
         self.validation_in_progress = False
         self.validation_queue_lock = asyncio.Lock()
         self.validation_queue_task = None
-        self.test_captcha_cooldowns = {} # User ID: last test timestamp for test button
-        self.test_captcha_delay = 60
         self._last_retry_check_date = None  # 追蹤上次重試檢查日期
 
         self.processing_stats = {
-        "ocr_solver_calls": 0,       # Times solver.solve_captcha was called
-        "ocr_valid_format": 0,     # Times solver returned success=True
-        "captcha_submissions": 0,  # Times a solved code was sent to API
-        "server_validation_success": 0, # Captcha accepted by server (not CAPTCHA_ERROR)
-        "server_validation_failure": 0, # Captcha rejected by server (CAPTCHA_ERROR)
         "total_fids_processed": 0,   # Count of completed claim_giftcode calls
         "total_processing_time": 0.0 # Sum of durations for completed calls
         }
 
-        # Captcha Solver Initialization Attempt
-        try:
-            self.settings_cursor.execute("""
-                CREATE TABLE IF NOT EXISTS ocr_settings (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    enabled INTEGER DEFAULT 1,
-                    save_images INTEGER DEFAULT 0
-                    -- Remove use_gpu and gpu_device columns if they existed
-                )""")
-            self.settings_conn.commit()
-
-            # Load latest OCR settings
-            self.settings_cursor.execute("SELECT enabled, save_images FROM ocr_settings ORDER BY id DESC LIMIT 1")
-            ocr_settings = self.settings_cursor.fetchone()
-
-            if ocr_settings:
-                enabled, save_images = ocr_settings
-                if enabled == 1:
-                    self.logger.info("GiftOps __init__: OCR is enabled. Initializing ONNX solver...")
-                    self.captcha_solver = GiftCaptchaSolver(save_images=save_images)
-                    if not self.captcha_solver.is_initialized:
-                        self.logger.error("GiftOps __init__: ONNX solver FAILED to initialize.")
-                        self.captcha_solver = None
-                    else:
-                        self.logger.info("GiftOps __init__: ONNX solver initialized successfully.")
-                else:
-                    self.logger.info("GiftOps __init__: OCR is disabled in settings.")
-            else:
-                self.logger.warning("GiftOps __init__: No OCR settings found in DB. Inserting defaults (Enabled=1, SaveImages=0).")
-                self.settings_cursor.execute("""
-                    INSERT INTO ocr_settings (enabled, save_images) VALUES (1, 0)
-                """)
-                self.settings_conn.commit()
-                self.logger.info("GiftOps __init__: Attempting initialization with default settings...")
-                self.captcha_solver = GiftCaptchaSolver(save_images=0)
-                if not self.captcha_solver.is_initialized:
-                    self.logger.error("GiftOps __init__: ONNX solver FAILED to initialize with defaults.")
-                    self.captcha_solver = None
-                else: # Ensure success is logged here for the CI
-                    self.logger.info("GiftOps __init__: ONNX solver initialized successfully.")
-
-        except ImportError as lib_err:
-            self.logger.exception(f"GiftOps __init__: ERROR - Missing required library for OCR (likely onnxruntime): {lib_err}. Captcha solving disabled.")
-            self.captcha_solver = None
-        except Exception as e:
-            self.logger.exception(f"GiftOps __init__: Unexpected error during Captcha solver setup: {e}")
-            self.logger.exception(f"Traceback: {traceback.format_exc()}")
-            self.captcha_solver = None
-
-        # 2CAPTCHA Service Initialization
-        try:
-            # Try to initialize 2CAPTCHA service using environment variable
-            twocaptcha_api_key = os.getenv("TWOCAPTCHA_API_KEY")
-            if twocaptcha_api_key and twocaptcha_api_key.strip():
-                self.two_captcha_service = TwoCaptchaService(twocaptcha_api_key)
-                self.logger.info("2CAPTCHA service initialized successfully.")
-            else:
-                self.two_captcha_service = None
-                self.logger.info("2CAPTCHA service not initialized - TWOCAPTCHA_API_KEY not found in environment variables.")
-        except Exception as e:
-            self.logger.exception(f"Error initializing 2CAPTCHA service: {e}")
-            self.two_captcha_service = None
+        # v2.1+ official redemption API no longer uses CAPTCHA. Retain existing
+        # legacy settings tables/files for rollback, but never initialize solvers.
+        self._redemption_lock = asyncio.Lock()
+        self._redemption_not_before = 0.0
+        self.processing_stats["redemption_submissions"] = 0
 
         # Test FID Settings Table
         try:
@@ -247,10 +175,7 @@ class GiftOperations(commands.Cog):
             self.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
             result = self.settings_cursor.fetchone()
             
-            if not result: # Insert the default test FID if no entry exists
-                self.settings_cursor.execute("INSERT INTO test_fid_settings (test_fid) VALUES (?)", ("244886619",))
-                self.settings_conn.commit()
-                self.logger.info("Initialized default test FID (244886619) in database")
+            self.settings_conn.commit()
         except Exception as e:
             self.logger.exception(f"Error setting up test FID table: {e}")
     
@@ -289,6 +214,7 @@ class GiftOperations(commands.Cog):
             async with self.validation_queue_lock:
                 if not self.validation_queue:
                     self.logger.info("Validation queue is empty, stopping processing")
+                    self.validation_queue_task = None
                     break
                 
                 queue_item = self.validation_queue.popleft()
@@ -324,6 +250,11 @@ class GiftOperations(commands.Cog):
                     self.alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
                     alliance_result = self.alliance_cursor.fetchone()
                     alliance_name = alliance_result[0] if alliance_result else f"Alliance {alliance_id}"
+                    if interaction:
+                        binding = self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
+                        if not binding or str(binding[0]) != str(interaction.guild_id):
+                            self.logger.warning("GiftOps: rejected cross-guild queued redemption")
+                            return
                     
                     # Send starting message only if interaction exists
                     progress_message = None
@@ -334,18 +265,27 @@ class GiftOperations(commands.Cog):
                                        f"**Gift Code:** `{giftcode}`",
                             color=discord.Color.blue()
                         )
-                        progress_message = await interaction.followup.send(embed=start_embed, ephemeral=True)
+                        try:
+                            progress_message = await interaction.followup.send(embed=start_embed, ephemeral=True)
+                        except Exception:
+                            self.logger.warning('GiftOps: manual progress interaction expired; continuing queued work')
                     
-                    # Execute the redemption
-                    await self.use_giftcode_for_alliance(alliance_id, giftcode)
+                    # Verify queued manual operation still belongs to the requesting guild.
+                    allowed = True
+                    if interaction:
+                        bound = self.alliance_cursor.execute(
+                            "SELECT discord_server_id FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
+                        ).fetchone()
+                        allowed = bool(bound and bound[0] and str(bound[0]) == str(interaction.guild_id))
+                    completed = await self.use_giftcode_for_alliance(alliance_id, giftcode) if allowed else False
                     
                     # Update the message with completion status if we have a message to update
                     if interaction and progress_message:
                         complete_embed = discord.Embed(
-                            title="✅ Redemption Complete",
-                            description=f"Gift code redemption completed for **{alliance_name}**.\n"
+                            title="✅ Redemption Complete" if completed else "⚠️ Redemption Incomplete",
+                            description=(f"Gift code redemption completed for **{alliance_name}**.\n" if completed else "Redemption did not finish successfully. Review the alliance settings or log.\n") +
                                        f"**Gift Code:** `{giftcode}`",
-                            color=discord.Color.green()
+                            color=discord.Color.green() if completed else discord.Color.orange()
                         )
                         try:
                             await progress_message.edit(embed=complete_embed)
@@ -373,7 +313,10 @@ class GiftOperations(commands.Cog):
         if self.cursor.fetchone():
             self.logger.info(f"Code '{giftcode}' already exists in database.")
             if message and channel:
-                await self._send_existing_code_response(message, giftcode, channel)
+                try:
+                    await self._send_existing_code_response(message, giftcode, channel)
+                except Exception:
+                    self.logger.warning("GiftOps: existing-code response could not be posted")
             
             # 即使禮品碼已存在，仍然觸發自動兌換（與手動新增一致）
             self.logger.info(f"[_process_queue_item] Triggering auto-use for existing code '{giftcode}'")
@@ -388,17 +331,26 @@ class GiftOperations(commands.Cog):
                 description=f"Validating `{giftcode}` (Position in queue: Processing now)",
                 color=discord.Color.blue()
             )
-            processing_message = await channel.send(embed=processing_embed)
+            try:
+                processing_message = await channel.send(embed=processing_embed)
+            except Exception:
+                self.logger.warning("GiftOps: validation progress message could not be posted")
         
         # Perform validation
         is_valid, validation_msg = await self.validate_gift_code_immediately(giftcode, source)
         
         # Handle validation result
         if message and channel:
-            await self._send_validation_response(message, giftcode, is_valid, validation_msg, processing_message)
+            try:
+                await self._send_validation_response(message, giftcode, is_valid, validation_msg, processing_message)
+            except Exception:
+                self.logger.warning("GiftOps: validation result could not be posted")
         
-        # Process auto-use if valid
-        if is_valid:
+        # Hold inconclusive codes for periodic revalidation.
+        if is_valid is None:
+            self.cursor.execute("INSERT OR IGNORE INTO gift_codes (giftcode, date, validation_status) VALUES (?, date('now'), 'pending')", (giftcode,))
+            self.conn.commit()
+        elif is_valid:
             await self._process_auto_use(giftcode)
     
     async def _send_existing_code_response(self, message, giftcode, channel):
@@ -567,90 +519,11 @@ class GiftOperations(commands.Cog):
     async def on_ready(self):
         """
         Handles cog setup when the bot is ready.
-        Initializes database tables, loads OCR settings, initializes the captcha solver if enabled,
-        validates gift code channels, and starts the background task loop.
+        Validates gift code channels and starts background task loops.
         """
         self.logger.info("GiftOps Cog: on_ready triggered.")
         try:
-            try:
-                self.logger.info("Checking ocr_settings table schema...")
-                conn_info = sqlite3.connect('db/settings.sqlite')
-                cursor_info = conn_info.cursor()
-                cursor_info.execute("PRAGMA table_info(ocr_settings)")
-                columns = [col[1] for col in cursor_info.fetchall()]
-                columns_to_drop = []
-                if 'use_gpu' in columns: columns_to_drop.append('use_gpu')
-                if 'gpu_device' in columns: columns_to_drop.append('gpu_device')
-                    
-                if columns_to_drop:
-                    sqlite_version = sqlite3.sqlite_version_info
-                    if sqlite_version >= (3, 35, 0):
-                        self.logger.info(f"Found old columns {columns_to_drop} in ocr_settings. SQLite version {sqlite3.sqlite_version} supports DROP COLUMN. Attempting removal.")
-                        for col_name in columns_to_drop:
-                            try:
-                                self.settings_cursor.execute(f"ALTER TABLE ocr_settings DROP COLUMN {col_name}")
-                                self.logger.info(f"Successfully dropped column: {col_name}")
-                            except Exception as drop_err:
-                                self.logger.error(f"Error dropping column {col_name}: {drop_err}")
-                        self.settings_conn.commit()
-                    else:
-                        self.logger.warning(f"Found old columns {columns_to_drop} in ocr_settings, but SQLite version {sqlite3.sqlite_version} (< 3.35.0) does not support DROP COLUMN easily. Columns will be ignored.")
-                else:
-                    self.logger.info("ocr_settings table schema is up to date.")
-                conn_info.close()
-            except Exception as schema_err:
-                self.logger.error(f"Error during ocr_settings schema check/cleanup: {schema_err}")
-
-            # OCR Settings Table Setup
-            self.logger.info("Setting up ocr_settings table (ensuring correct schema)...")
-            self.settings_cursor.execute("""
-                CREATE TABLE IF NOT EXISTS ocr_settings (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    enabled INTEGER DEFAULT 1,
-                    save_images INTEGER DEFAULT 0
-                )
-            """)
-            self.settings_conn.commit()
-            self.logger.info("ocr_settings table checked/created.")
-
-            # Initialize Default OCR Settings if Needed
-            self.settings_cursor.execute("SELECT COUNT(*) FROM ocr_settings")
-            count = self.settings_cursor.fetchone()[0]
-            if count == 0:
-                self.logger.info("No OCR settings found, inserting defaults (Enabled=1, SaveImages=0)...")
-                self.settings_cursor.execute("""
-                    INSERT INTO ocr_settings (enabled, save_images) VALUES (1, 0)
-                """)
-                self.settings_conn.commit()
-                self.logger.info("Default OCR settings inserted.")
-            else:
-                self.logger.info(f"Found {count} existing OCR settings row(s). Using the latest.")
-
-            # Load OCR Settings and Initialize Solver
-            if self.captcha_solver is None:
-                self.logger.warning("Captcha solver not initialized in __init__, attempting again in on_ready...")
-                self.settings_cursor.execute("SELECT enabled, save_images FROM ocr_settings ORDER BY id DESC LIMIT 1")
-                ocr_settings = self.settings_cursor.fetchone()
-
-                if ocr_settings:
-                    enabled, save_images_setting = ocr_settings
-                    self.logger.info(f"on_ready loaded settings: Enabled={enabled}, SaveImages={save_images_setting}")
-                    if enabled == 1:
-                        self.logger.info("OCR is enabled, attempting ONNX initialization...")
-                        try:
-                            self.captcha_solver = GiftCaptchaSolver(save_images=save_images_setting)
-                            if not self.captcha_solver.is_initialized:
-                                self.logger.error("ONNX solver FAILED to initialize in on_ready.")
-                                self.captcha_solver = None
-                        except Exception as e:
-                            self.logger.exception("Failed to initialize Captcha Solver in on_ready.")
-                            self.captcha_solver = None
-                    else:
-                        self.logger.info("OCR is disabled in settings (checked in on_ready).")
-                else:
-                    self.logger.warning("Could not load OCR settings from database in on_ready.")
-            else:
-                self.logger.info("Captcha solver was already initialized.")
+            self.logger.info("GiftOps: state-aware redemption enabled; legacy CAPTCHA settings retained but unused.")
 
             # Gift Code Channel Validation
             self.logger.info("Validating gift code channels...")
@@ -671,17 +544,7 @@ class GiftOperations(commands.Cog):
                     self.logger.warning(f"Missing send message permissions in channel {channel_id}. Functionality may be limited.")
 
             if invalid_channels:
-                unique_invalid_channels = list(set(invalid_channels))
-                self.logger.info(f"Removing {len(unique_invalid_channels)} invalid channel configurations from database: {unique_invalid_channels}")
-                placeholders = ','.join('?' * len(unique_invalid_channels))
-                try:
-                    self.cursor.execute(f"DELETE FROM giftcode_channel WHERE channel_id IN ({placeholders})", unique_invalid_channels)
-                    self.conn.commit()
-                    self.logger.info("Successfully removed invalid channel configurations.")
-                except sqlite3.Error as db_err:
-                    self.logger.exception(f"DATABASE ERROR removing invalid channels from database: {db_err}")
-            else:
-                self.logger.info("All configured gift code channels appear valid.")
+                self.logger.warning("Unreachable gift channels retained for administrator review: %s", invalid_channels)
 
             # Start periodic validation loop
             if not self.periodic_validation_loop.is_running():
@@ -757,139 +620,53 @@ class GiftOperations(commands.Cog):
             except Exception as log_e:
                 self.logger.exception(f"GiftOps: CRITICAL - Failed to write on_message handler error log: {log_e}")
 
-    async def verify_test_fid(self, fid):
-        """
-        Verify that a FID is valid by attempting to login to the account.
-        
-        Args:
-            fid (str): The FID to verify
-            
-        Returns:
-            tuple: (is_valid, message) where is_valid is a boolean and message is a string
-        """
-        try:
-            self.logger.info(f"Verifying test FID: {fid}")
-            
-            session, response_stove_info = self.get_stove_info_wos(player_id=fid)
-            
-            try:
-                player_info_json = response_stove_info.json()
-            except json.JSONDecodeError:
-                self.logger.error(f"Invalid JSON response when verifying FID {fid}")
-                return False, "Invalid response from server"
-            
-            login_successful = player_info_json.get("msg") == "success"
-            
-            if login_successful:
-                try:
-                    nickname = player_info_json.get("data", {}).get("nickname", "Unknown")
-                    furnace_lv = player_info_json.get("data", {}).get("stove_lv", "Unknown")
-                    self.logger.info(f"Test FID {fid} is valid. Nickname: {nickname}, Level: {furnace_lv}")
-                    return True, "Valid account"
-                except Exception as e:
-                    self.logger.exception(f"Error parsing player info for FID {fid}: {e}")
-                    return True, "Valid account (but error getting details)"
-            else:
-                error_msg = player_info_json.get("msg", "Unknown error")
-                self.logger.info(f"Test FID {fid} is invalid. Error: {error_msg}")
-                return False, f"Login failed: {error_msg}"
-        
-        except Exception as e:
-            self.logger.exception(f"Error verifying test FID {fid}: {e}")
-            return False, f"Verification error: {str(e)}"
 
-    async def update_test_fid(self, new_fid):
-        """
-        Update the test FID in the database.
-        
-        Args:
-            new_fid (str): The new test FID
-            
-        Returns:
-            bool: True if update was successful, False otherwise
-        """
-        try:
-            self.logger.info(f"Updating test FID to: {new_fid}")
-            
-            self.settings_cursor.execute("""
-                INSERT INTO test_fid_settings (test_fid) VALUES (?)
-            """, (new_fid,))
-            self.settings_conn.commit()
-            
-            self.logger.info(f"Test FID updated successfully to {new_fid}")
-            return True
-        
-        except sqlite3.Error as db_err:
-            self.logger.exception(f"Database error updating test FID: {db_err}")
-            return False
-        except Exception as e:
-            self.logger.exception(f"Unexpected error updating test FID: {e}")
-            return False
 
     def get_test_fid(self):
-        """
-        Get the current test FID from the database.
-        
-        Returns:
-            str: The current test FID, or the default "244886619" if not found
-        """
+        # Legacy configured FID is a preference only, never a hard-coded external player.
         try:
-            self.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
-            result = self.settings_cursor.fetchone()
-            return result[0] if result else "244886619"
-        except Exception as e:
-            self.logger.exception(f"Error getting test FID: {e}")
-            return "244886619"
+            row = self.settings_cursor.execute(
+                "SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return str(row[0]) if row and row[0] else None
+        except sqlite3.Error:
+            self.logger.exception("GiftOps: test FID settings unavailable")
+            return None
     
     async def get_validation_fid(self):
-        """Get the best available FID for gift code validation.
-        
-        Hierarchy:
-        1. Configured test FID (if valid)
-        2. Random alliance member FID (if no test FID)
-        3. Relo default FID (244886619) as fallback
-        
-        Returns:
-            tuple: (fid, source) where source is 'test_fid', 'alliance_member', or 'default'
-        """
+        # Only registered members from alliances that opted into auto-redemption.
+        # Never substitute an unrelated, hardcoded FID or guess a player's state.
+        preferred = self.get_test_fid()
         try:
-            # First try: Use configured test FID if it's valid
-            test_fid = self.get_test_fid()
-            
-            # Check if test FID is actually configured (not default)
-            self.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
-            result = self.settings_cursor.fetchone()
-            
-            if result and result[0] != "244886619":
-                # Test FID is configured, verify it's valid
-                is_valid, _ = await self.verify_test_fid(test_fid)
-                if is_valid:
-                    self.logger.info(f"Using configured test FID for validation: {test_fid}")
-                    return test_fid, 'test_fid'
-            
-            # Second try: Use a random alliance member
-            with sqlite3.connect('db/users.sqlite') as users_conn:
-                users_cursor = users_conn.cursor()
-                users_cursor.execute("""
-                    SELECT fid, nickname FROM users 
-                    WHERE alliance IS NOT NULL AND alliance != '' 
-                    ORDER BY RANDOM() 
-                    LIMIT 1
-                """)
-                member = users_cursor.fetchone()
-                
-                if member:
-                    fid, nickname = member
-                    self.logger.info(f"Using alliance member FID for validation: {fid} ({nickname})")
-                    return fid, 'alliance_member'
-            
-            # Third try: Fall back to default FID
-            self.logger.info("No alliance members found, using default FID for validation: 244886619")
-            return "244886619", 'default'
-            
-        except Exception as e:
-            self.logger.exception(f"Error in get_validation_fid: {e}")
-            return "244886619", 'default'
+            enabled = [str(r[0]) for r in self.cursor.execute(
+                "SELECT alliance_id FROM giftcodecontrol WHERE status = 1"
+            ).fetchall()]
+            if not enabled:
+                return None, "no_enabled_alliance"
+            valid = {
+                str(aid) for aid, gid in self.alliance_cursor.execute(
+                    "SELECT alliance_id, discord_server_id FROM alliance_list"
+                ).fetchall()
+                if normalize_state(gid) is not None and self.bot.get_guild(int(gid))
+            }
+            enabled = [aid for aid in enabled if aid in valid]
+            if not enabled:
+                return None, "no_bound_alliance"
+            marks = ",".join("?" for _ in enabled)
+            with closing(sqlite3.connect("file:db/users.sqlite?mode=ro", uri=True, timeout=10)) as db:
+                rows = db.execute(
+                    f"SELECT fid, kid FROM users WHERE alliance IN ({marks}) AND kid IS NOT NULL ORDER BY fid",
+                    enabled,
+                ).fetchall()
+            candidates = [fid for fid, kid in rows if normalize_state(kid) is not None]
+            if preferred:
+                for fid in candidates:
+                    if str(fid) == preferred:
+                        return fid, "configured_member"
+            return (candidates[0], "alliance_member") if candidates else (None, "no_known_state")
+        except (sqlite3.Error, ValueError, TypeError):
+            self.logger.exception("GiftOps: unable to resolve validation member")
+            return None, "db_unavailable"
     
     async def validate_gift_code_immediately(self, giftcode, source="unknown"):
         """Immediately validate a gift code when it's added from any source.
@@ -924,7 +701,9 @@ class GiftOperations(commands.Cog):
                     return True, "Code already validated"
             
             # Perform validation using the selected FID
-            status = await self.claim_giftcode_rewards_wos(validation_fid, giftcode)
+            if validation_fid is None:
+                return None, "No enabled alliance has a member with a known state"
+            status = await self.claim_giftcode_rewards_wos(validation_fid, giftcode, skip_cache=True)
             
             # Handle validation results
             if status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE", "TOO_SMALL_SPEND_MORE", "TOO_POOR_SPEND_MORE"]:
@@ -983,14 +762,6 @@ class GiftOperations(commands.Cog):
         )
         sign = hashlib.md5(f"{encoded_data}{secret}".encode()).hexdigest()
 
-        if debug_sign_error: # Debug logging for sign error when requested
-            self.logger.error(f"[SIGN ERROR DEBUG] Input data: {data}")
-            self.logger.error(f"[SIGN ERROR DEBUG] Encoded data: {encoded_data}")
-            self.logger.error(f"[SIGN ERROR DEBUG] String being hashed: {encoded_data}{secret}")
-            self.logger.error(f"[SIGN ERROR DEBUG] Secret key: {secret}")
-            self.logger.error(f"[SIGN ERROR DEBUG] Generated signature: {sign}")
-            self.logger.error(f"[SIGN ERROR DEBUG] Final payload: {{'sign': '{sign}', **{data}}}")
-        
         return {"sign": sign, **data}
 
     def batch_insert_user_giftcodes(self, user_giftcode_data):
@@ -1098,463 +869,81 @@ class GiftOperations(commands.Cog):
         except Exception as e:
             self.logger.exception(f"GiftOps: Error in batch_process_alliance_results: {e}")
 
-    def get_stove_info_wos(self, player_id):
-        session = requests.Session()
-        session.mount("https://", HTTPAdapter(max_retries=self.retry_config))
 
-        data_to_encode = {
-            "fid": f"{player_id}",
-            "time": f"{int(datetime.now().timestamp())}",
-        }
-        data = self.encode_data(data_to_encode)
-        
-        response_stove_info = session.post(
-            self.wos_player_info_url,
-            headers=self.wos_api_headers,
-            data=data,
-        )
-        return session, response_stove_info
 
-    async def _try_2captcha_fallback(self, image_bytes, captcha_image_base64):
-        """
-        當OCR四次失敗後，使用2CAPTCHA作為回退機制
-        
-        Args:
-            image_bytes: 原始驗證碼圖片的bytes
-            captcha_image_base64: Base64編碼的驗證碼圖片
-            
-        Returns:
-            tuple: (captcha_code, success, method)
-        """
-        try:
-            if not self.two_captcha_service:
-                return None, False, "2CAPTCHA_NOT_CONFIGURED"
-            
-            if not self.two_captcha_service.is_configured():
-                return None, False, "2CAPTCHA_NOT_CONFIGURED"
-            
-            self.logger.info("嘗試使用2CAPTCHA解決驗證碼...")
-            
-            # 準備base64數據
-            try:
-                if captcha_image_base64.startswith("data:image"):
-                    img_b64_data = captcha_image_base64.split(",", 1)[1]
-                else:
-                    img_b64_data = captcha_image_base64
-            except Exception as e:
-                self.logger.error(f"準備2CAPTCHA base64數據失敗: {e}")
-                return None, False, "2CAPTCHA_DATA_ERROR"
-            
-            # 使用2CAPTCHA解碼
-            success, result, error = await self.two_captcha_service.solve_captcha(img_b64_data)
-            
-            if success and result:
-                self.logger.info(f"2CAPTCHA解碼成功: {result}")
-                return result, True, "2CAPTCHA"
-            else:
-                self.logger.warning(f"2CAPTCHA解碼失敗: {error}")
-                return None, False, f"2CAPTCHA_ERROR: {error}"
-                
-        except Exception as e:
-            self.logger.exception(f"2CAPTCHA回退過程中發生錯誤: {e}")
-            return None, False, f"2CAPTCHA_EXCEPTION: {str(e)}"
 
-    async def attempt_gift_code_with_api(self, player_id, giftcode, session):
-        """Attempt to redeem a gift code."""
-        max_ocr_attempts = 4
-        
-        for attempt in range(max_ocr_attempts):
-            self.logger.info(f"GiftOps: Attempt {attempt + 1}/{max_ocr_attempts} to fetch/solve captcha for FID {player_id}")
-            
-            # Fetch captcha
-            captcha_image_base64, error = await self.fetch_captcha(player_id, session)
-            
-            if error:
-                if error == "CAPTCHA_TOO_FREQUENT":
-                    self.logger.info(f"GiftOps: API returned CAPTCHA_TOO_FREQUENT for FID {player_id}")
-                    return "CAPTCHA_TOO_FREQUENT", None, None, None
-                else:
-                    self.logger.error(f"GiftOps: Captcha fetch error for FID {player_id}: {error}")
-                    return "CAPTCHA_FETCH_ERROR", None, None, None
-            
-            if not captcha_image_base64:
-                self.logger.warning(f"GiftOps: No captcha image returned for FID {player_id}")
-                return "CAPTCHA_FETCH_ERROR", None, None, None
-            
-            # Decode captcha image
-            try:
-                if captcha_image_base64.startswith("data:image"):
-                    img_b64_data = captcha_image_base64.split(",", 1)[1]
-                else:
-                    img_b64_data = captcha_image_base64
-                image_bytes = base64.b64decode(img_b64_data)
-            except Exception as decode_err:
-                self.logger.error(f"Failed to decode base64 image for FID {player_id}: {decode_err}")
-                return "CAPTCHA_FETCH_ERROR", None, None, None
-            
-            # Solve captcha
-            self.processing_stats["ocr_solver_calls"] += 1
-            captcha_code, success, method, confidence, _ = await self.captcha_solver.solve_captcha(
-                image_bytes, fid=player_id, attempt=attempt)
-            
-            if not success:
-                self.logger.info(f"GiftOps: OCR failed for FID {player_id} on attempt {attempt + 1}")
-                if attempt == max_ocr_attempts - 1:
-                    # 第四次嘗試失敗，嘗試使用2CAPTCHA
-                    if self.two_captcha_service and self.two_captcha_service.is_configured():
-                        self.logger.info(f"GiftOps: OCR failed four times for FID {player_id}, attempting 2CAPTCHA fallback")
-                        captcha_code, captcha_success, fallback_method = await self._try_2captcha_fallback(
-                            image_bytes, captcha_image_base64)
-                        
-                        if captcha_success and captcha_code:
-                            self.logger.info(f"GiftOps: 2CAPTCHA solved for {player_id}: {captcha_code}")
-                            
-                            # 使用2CAPTCHA的解碼結果繼續兌換
-                            data_to_encode = {
-                                "fid": f"{player_id}",
-                                "cdk": giftcode,
-                                "captcha_code": captcha_code,
-                                "time": f"{int(datetime.now().timestamp()*1000)}"
-                            }
-                            data = self.encode_data(data_to_encode)
-                            self.processing_stats["captcha_submissions"] += 1
-                            
-                            # Submit to gift code API
-                            response_giftcode = session.post(
-                                self.wos_giftcode_url,
-                                headers=self.wos_api_headers,
-                                data=data,
-                            )
-                            
-                            # Log the redemption attempt
-                            log_entry_redeem = f"\n{datetime.now()} API REQ - Gift Code Redeem (2CAPTCHA)\nFID:{player_id}, Code:{giftcode}, Captcha:{captcha_code}\n"
-                            try:
-                                response_json_redeem = response_giftcode.json()
-                                log_entry_redeem += f"Resp Code: {response_giftcode.status_code}\nResponse JSON:\n{json.dumps(response_json_redeem, indent=2)}\n"
-                            except json.JSONDecodeError:
-                                response_json_redeem = {}
-                                log_entry_redeem += f"Resp Code: {response_giftcode.status_code}\nResponse Text (Not JSON): {response_giftcode.text[:500]}...\n"
-                            log_entry_redeem += "-" * 50 + "\n"
-                            self.giftlog.info(log_entry_redeem.strip())
-                            
-                            # Parse response and process normally
-                            msg = response_json_redeem.get("msg", "Unknown Error").strip('.')
-                            err_code = response_json_redeem.get("err_code")
-                            
-                            # Determine status using the same logic as before
-                            captcha_errors = {
-                                ("CAPTCHA CHECK ERROR", 40103),
-                                ("CAPTCHA GET TOO FREQUENT", 40100),
-                                ("CAPTCHA CHECK TOO FREQUENT", 40101),
-                                ("CAPTCHA EXPIRED", 40102)
-                            }
-                            
-                            is_captcha_error = (msg, err_code) in captcha_errors
-                            if is_captcha_error:
-                                self.processing_stats["server_validation_failure"] += 1
-                                return "CAPTCHA_INVALID", image_bytes, captcha_code, fallback_method
-                            else:
-                                self.processing_stats["server_validation_success"] += 1
-                            
-                            # Return the appropriate status based on response
-                            if msg == "SUCCESS":
-                                status = "SUCCESS"
-                            elif msg == "RECEIVED" and err_code == 40008:
-                                status = "RECEIVED"
-                            elif msg == "SAME TYPE EXCHANGE" and err_code == 40011:
-                                status = "SAME TYPE EXCHANGE"
-                            elif msg == "TIME ERROR" and err_code == 40007:
-                                status = "TIME_ERROR"
-                            elif msg == "CDK NOT FOUND" and err_code == 40014:
-                                status = "CDK_NOT_FOUND"
-                            elif msg == "USED" and err_code == 40005:
-                                status = "USAGE_LIMIT"
-                            elif msg == "TIMEOUT RETRY" and err_code == 40004:
-                                status = "TIMEOUT_RETRY"
-                            elif msg == "NOT LOGIN":
-                                status = "LOGIN_EXPIRED_MID_PROCESS"
-                            elif "sign error" in msg.lower():
-                                status = "SIGN_ERROR"
-                            elif msg == "STOVE_LV ERROR" and err_code == 40006:
-                                status = "TOO_SMALL_SPEND_MORE"
-                            elif msg == "RECHARGE_MONEY ERROR" and err_code == 40017:
-                                status = "TOO_POOR_SPEND_MORE"
-                            else:
-                                status = "UNKNOWN_API_RESPONSE"
-                            
-                            return status, image_bytes, captcha_code, fallback_method
-                        else:
-                            self.logger.info(f"GiftOps: 2CAPTCHA also failed for FID {player_id}")
-                            return "MAX_CAPTCHA_ATTEMPTS_REACHED", image_bytes, None, "2CAPTCHA_FAILED"
-                    else:
-                        self.logger.info(f"GiftOps: 2CAPTCHA not configured, giving up after 4 OCR attempts for FID {player_id}")
-                        return "MAX_CAPTCHA_ATTEMPTS_REACHED", image_bytes, None, None
-                continue
-            
-            self.processing_stats["ocr_valid_format"] += 1
-            self.logger.info(f"GiftOps: OCR solved for {player_id}: {captcha_code} (method:{method}, conf:{confidence:.2f}, attempt:{attempt+1})")
-            
-            # Submit gift code with solved captcha
-            data_to_encode = {
-                "fid": f"{player_id}",
-                "cdk": giftcode,
-                "captcha_code": captcha_code,
-                "time": f"{int(datetime.now().timestamp()*1000)}"
-            }
-            data = self.encode_data(data_to_encode)
-            self.processing_stats["captcha_submissions"] += 1
-            
-            # Submit to gift code API
-            response_giftcode = session.post(
-                self.wos_giftcode_url,
-                headers=self.wos_api_headers,
-                data=data,
-            )
-            
-            # Log the redemption attempt
-            log_entry_redeem = f"\n{datetime.now()} API REQ - Gift Code Redeem\nFID:{player_id}, Code:{giftcode}, Captcha:{captcha_code}\n"
-            try:
-                response_json_redeem = response_giftcode.json()
-                log_entry_redeem += f"Resp Code: {response_giftcode.status_code}\nResponse JSON:\n{json.dumps(response_json_redeem, indent=2)}\n"
-            except json.JSONDecodeError:
-                response_json_redeem = {}
-                log_entry_redeem += f"Resp Code: {response_giftcode.status_code}\nResponse Text (Not JSON): {response_giftcode.text[:500]}...\n"
-            log_entry_redeem += "-" * 50 + "\n"
-            self.giftlog.info(log_entry_redeem.strip())
-            
-            # Parse response
-            msg = response_json_redeem.get("msg", "Unknown Error").strip('.')
-            err_code = response_json_redeem.get("err_code")
-            
-            # Consolidate all captcha errors
-            captcha_errors = {
-                ("CAPTCHA CHECK ERROR", 40103),
-                ("CAPTCHA GET TOO FREQUENT", 40100),
-                ("CAPTCHA CHECK TOO FREQUENT", 40101),
-                ("CAPTCHA EXPIRED", 40102)
-            }
-            
-            is_captcha_error = (msg, err_code) in captcha_errors
-            
-            if is_captcha_error:
-                self.processing_stats["server_validation_failure"] += 1
-                if attempt == max_ocr_attempts - 1:
-                    return "CAPTCHA_INVALID", image_bytes, captcha_code, method
-                else:
-                    self.logger.info(f"GiftOps: CAPTCHA_INVALID for FID {player_id} on attempt {attempt + 1} (msg: {msg}). Retrying...")
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
-                    continue
-            else:
-                self.processing_stats["server_validation_success"] += 1
-            
-            # Determine final status
-            if msg == "SUCCESS":
-                status = "SUCCESS"
-            elif msg == "RECEIVED" and err_code == 40008:
-                status = "RECEIVED"
-            elif msg == "SAME TYPE EXCHANGE" and err_code == 40011:
-                status = "SAME TYPE EXCHANGE"
-            elif msg == "TIME ERROR" and err_code == 40007:
-                status = "TIME_ERROR"
-            elif msg == "CDK NOT FOUND" and err_code == 40014:
-                status = "CDK_NOT_FOUND"
-            elif msg == "USED" and err_code == 40005:
-                status = "USAGE_LIMIT"
-            elif msg == "TIMEOUT RETRY" and err_code == 40004:
-                status = "TIMEOUT_RETRY"
-            elif msg == "NOT LOGIN":
-                status = "LOGIN_EXPIRED_MID_PROCESS"
-            elif "sign error" in msg.lower():
-                status = "SIGN_ERROR"
-                self.logger.error(f"[SIGN ERROR] Sign error detected for FID {player_id}, code {giftcode}")
-                self.logger.error(f"[SIGN ERROR] Response: {response_json_redeem}")
-            elif msg == "STOVE_LV ERROR" and err_code == 40006:
-                status = "TOO_SMALL_SPEND_MORE"
-                self.logger.error(f"[FURNACE LVL ERROR] Furnace level is too low for FID {player_id}, code {giftcode}")
-                self.logger.error(f"[FURNACE LVL ERROR] Response: {response_json_redeem}")
-            elif msg == "RECHARGE_MONEY ERROR" and err_code == 40017:
-                status = "TOO_POOR_SPEND_MORE"
-                self.logger.error(f"[VIP LEVEL ERROR] VIP level is too low for FID {player_id}, code {giftcode}")
-                self.logger.error(f"[VIP LEVEL ERROR] Response: {response_json_redeem}")
-            else:
-                status = "UNKNOWN_API_RESPONSE"
-                self.logger.info(f"Unknown API response for {player_id}: msg='{msg}', err_code={err_code}")
-            
-            return status, image_bytes, captcha_code, method
-        
-        return "MAX_CAPTCHA_ATTEMPTS_REACHED", None, None, None
-
-    async def claim_giftcode_rewards_wos(self, player_id, giftcode):
-
+    async def claim_giftcode_rewards_wos(self, player_id, giftcode, *, skip_cache=False, expected_alliance_id=None):
+        """State-aware redemption. No legacy login/CAPTCHA; only roster-backed FIDs."""
         giftcode = self.clean_gift_code(giftcode)
-        process_start_time = time.time()
+        start = time.monotonic()
         status = "ERROR"
-        image_bytes = None
-        captcha_code = None
-        method = "N/A"
-
         try:
-            # Cache Check
-            test_fid = self.get_test_fid()
-            if player_id != test_fid:
-                self.cursor.execute("SELECT status FROM user_giftcodes WHERE fid = ? AND giftcode = ?", (player_id, giftcode))
-                existing_record = self.cursor.fetchone()
-                if existing_record:
-                    if existing_record[0] in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE", "TIME_ERROR", "CDK_NOT_FOUND", "USAGE_LIMIT"]:
-                        self.logger.info(f"CACHE HIT - User {player_id} code '{giftcode}' status: {existing_record[0]}")
-                        status = existing_record[0]
-                        return status
-
-            # Check if OCR Enabled and Solver Ready
-            self.settings_cursor.execute("SELECT enabled FROM ocr_settings ORDER BY id DESC LIMIT 1")
-            ocr_settings_row = self.settings_cursor.fetchone()
-            ocr_enabled = ocr_settings_row[0] if ocr_settings_row else 0
-
-            if not (ocr_enabled == 1 and self.captcha_solver):
-                status = "OCR_DISABLED" if ocr_enabled == 0 else "SOLVER_ERROR"
-                log_msg = f"{datetime.now()} Skipping captcha: OCR disabled (Enabled={ocr_enabled}) or Solver not ready ({self.captcha_solver is None}) for FID {player_id}.\n"
-                self.logger.info(log_msg.strip())
+            if player_id is None:
+                status = "NO_STATE"
                 return status
-
-            # Initialize captcha solver stats
-            self.logger.info(f"GiftOps: OCR enabled and solver initialized for FID {player_id}.")
-            self.captcha_solver.reset_run_stats()
-            
-            # Get player session
-            session, response_stove_info = self.get_stove_info_wos(player_id=player_id)
-            log_entry_player = f"\n{datetime.now()} API REQUEST - Player Info\nPlayer ID: {player_id}\n"
-            try:
-                response_json_player = response_stove_info.json()
-                log_entry_player += f"Response Code: {response_stove_info.status_code}\nResponse JSON:\n{json.dumps(response_json_player, indent=2)}\n"
-            except json.JSONDecodeError:
-                log_entry_player += f"Response Code: {response_stove_info.status_code}\nResponse Text (Not JSON): {response_stove_info.text[:500]}...\n"
-            log_entry_player += "-" * 50 + "\n"
-            self.giftlog.info(log_entry_player.strip())
-
-            try:
-                player_info_json = response_stove_info.json()
-            except json.JSONDecodeError:
-                player_info_json = {}
-            login_successful = player_info_json.get("msg") == "success"
-
-            if not login_successful:
-                # Distinguish "role not exist" (err_code 40001) from other login failures
-                err_code = player_info_json.get("err_code")
-                api_msg = player_info_json.get("msg", "")
-                if err_code == 40001 or "role not exist" in str(api_msg).lower():
-                    status = "ROLE_NOT_EXIST"
-                else:
-                    status = "LOGIN_FAILED"
-                if response_stove_info.status_code == 403:
-                    err_detail = f"HTTP 403 - {response_stove_info.text[:200]}"
-                    self.logger.warning(f"GiftOps: Player Info API returned 403 for FID {player_id}. Server may be blocking requests (check User-Agent/Referer or IP).")
-                elif not player_info_json:
-                    err_detail = f"HTTP {response_stove_info.status_code} - {response_stove_info.text[:200]}"
-                else:
-                    err_detail = player_info_json.get("msg", "Unknown")
-                log_message = f"{datetime.now()} Login failed for FID {player_id}: {err_detail}\n"
-                self.giftlog.info(log_message.strip())
+            # A fresh read also guards against a member moving since queue creation.
+            with closing(sqlite3.connect("file:db/users.sqlite?mode=ro", uri=True, timeout=10)) as db:
+                row = db.execute("SELECT kid, alliance FROM users WHERE fid = ?", (player_id,)).fetchone()
+            if not row or expected_alliance_id is not None and str(row[1]) != str(expected_alliance_id):
+                status = "MEMBER_NOT_IN_ALLIANCE"
                 return status
-
-            # Try gift code redemption
-            self.logger.info(f"GiftOps: Starting gift code redemption for FID {player_id}")
-            
-            status, image_bytes, captcha_code, method = await self.attempt_gift_code_with_api(
-                player_id, giftcode, session
-            )
-
-            # Handle database updates for successful redemptions
-            if player_id != self.get_test_fid() and status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE"]:
-                try:
-                    user_giftcode_data = [(player_id, giftcode, status)]
-                    self.batch_insert_user_giftcodes(user_giftcode_data)
-                    
-                    # Check if code needs validation
-                    self.cursor.execute("""
-                        SELECT validation_status FROM gift_codes 
-                        WHERE giftcode = ? AND validation_status = 'pending'
-                    """, (giftcode,))
-                    
-                    if self.cursor.fetchone():
-                        giftcodes_to_validate = [giftcode]
-                        self.batch_update_gift_codes_validation(giftcodes_to_validate)
-                        
-                        # If this code was just validated for the first time, send to API
-                        self.logger.info(f"Code '{giftcode}' validated for the first time - sending to API")
+            if not skip_cache:
+                cached = self.cursor.execute(
+                    "SELECT status FROM user_giftcodes WHERE fid = ? AND giftcode = ?",
+                    (player_id, giftcode),
+                ).fetchone()
+                if cached and cached[0] in SUCCESS_STATUSES:
+                    status = cached[0]
+                    return status
+            kid = normalize_state(row[0])
+            if kid is None:
+                status = "NO_STATE"
+                return status
+            # One request at a time, honor server Retry-After. Timestamp in seconds.
+            async with self._redemption_lock:
+                wait = self._redemption_not_before - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                payload = self.encode_data({
+                    "fid": str(player_id), "cdk": giftcode, "kid": str(kid),
+                    "time": str(int(time.time())),
+                })
+                def submit():
+                    with requests.Session() as session:
+                        session.headers.update(self.wos_api_headers)
+                        response = session.post(self.wos_giftcode_url, data=payload, timeout=(10, 30))
                         try:
-                            asyncio.create_task(self.api.add_giftcode(giftcode))
-                        except Exception as api_err:
-                            self.logger.exception(f"Error sending validated code '{giftcode}' to API: {api_err}")
-                    
-                    self.giftlog.info(f"DATABASE - Saved/Updated status for User {player_id}, Code '{giftcode}', Status {status}\n")
-                except Exception as db_err:
-                    self.giftlog.exception(f"DATABASE ERROR saving/replacing status for {player_id}/{giftcode}: {db_err}\n")
-                    self.giftlog.exception(f"STACK TRACE: {traceback.format_exc()}\n")
-                
-        except Exception as e:
-            error_timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            error_details = traceback.format_exc()
-            log_message = (
-                f"\n--- UNEXPECTED ERROR in claim_giftcode_rewards_wos ({error_timestamp}) ---\n"
-                f"Player ID: {player_id}, Gift Code: {giftcode}\nError: {str(e)}\n"
-                f"Traceback:\n{error_details}\n"
-                f"---------------------------------------------------------------------\n"
-            )
-            self.logger.exception(f"GiftOps: UNEXPECTED Error claiming code {giftcode} for FID {player_id}. Details logged.")
-            try:
-                self.giftlog.error(log_message.strip())
-            except Exception as log_e: self.logger.exception(f"GiftOps: CRITICAL - Failed to write unexpected error log: {log_e}")
+                            body = response.json()
+                        except (ValueError, TypeError):
+                            body = {}
+                        return response.status_code, body, response.headers.get("Retry-After")
+                self.processing_stats["redemption_submissions"] += 1
+                http_status, body, retry_after = await asyncio.to_thread(submit)
+                status = classify_response(http_status, body)
+                delay = retry_after_seconds(retry_after)
+                if status == "TIMEOUT_RETRY":
+                    delay = max(delay, 60.0)
+                self._redemption_not_before = max(self._redemption_not_before, time.monotonic() + delay)
+            if status in SUCCESS_STATUSES:
+                self.batch_insert_user_giftcodes([(player_id, giftcode, status)])
+            if status in {"STATE_MISMATCH", "ROLE_NOT_EXIST"}:
+                self.logger.warning("GiftOps: roster review required (FID %s state %s): %s; member retained",
+                                    player_id, kid, status)
+            # Log classified outcomes only; never write the signed request or secrets.
+            self.giftlog.info("Redemption: FID=%s state=%s HTTP=%s status=%s", player_id, kid, http_status, status)
+        except sqlite3.Error:
+            status = "DB_UNAVAILABLE"
+            self.logger.exception("GiftOps: redemption database unavailable")
+        except requests.exceptions.RequestException as e:
+            status = "CONNECTION_ERROR"
+            self.logger.warning("GiftOps: redemption request failed: %s", type(e).__name__)
+        except Exception:
             status = "ERROR"
-
+            self.logger.exception("GiftOps: unexpected redemption failure")
         finally:
-            process_end_time = time.time()
-            duration = process_end_time - process_start_time
             self.processing_stats["total_fids_processed"] += 1
-            self.processing_stats["total_processing_time"] += duration
-            self.logger.info(f"GiftOps: claim_giftcode_rewards_wos completed for FID {player_id}. Status: {status}, Duration: {duration:.3f}s")
-
-        # Image save handling
-        if image_bytes and self.captcha_solver and self.captcha_solver.save_images_mode > 0:
-            save_mode = self.captcha_solver.save_images_mode
-            should_save = False
-            filename_base = None
-            log_prefix = ""
-
-            is_success = status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE"]
-            is_fail_server = status == "CAPTCHA_INVALID"
-
-            if is_success and save_mode in [2, 3]:
-                should_save = True
-                log_prefix = f"Captcha OK (Solver: {method})"
-                solved_code_str = captcha_code if captcha_code else "UNKNOWN_SOLVE"
-                filename_base = f"{solved_code_str}.png"
-            elif is_fail_server and save_mode in [1, 3]:
-                should_save = True
-                log_prefix = f"Captcha Fail Server (Solver: {method} -> {status})"
-                solved_code_str = captcha_code if captcha_code else "UNKNOWN_SENT"
-                timestamp = int(time.time())
-                filename_base = f"FAIL_SERVER_{solved_code_str}_{timestamp}.png"
-
-            if should_save and filename_base:
-                try:
-                    save_path = os.path.join(self.captcha_solver.captcha_dir, filename_base)
-                    counter = 1
-                    base, ext = os.path.splitext(filename_base)
-                    while os.path.exists(save_path) and counter <= 100:
-                        save_path = os.path.join(self.captcha_solver.captcha_dir, f"{base}_{counter}{ext}")
-                        counter += 1
-
-                    if counter > 100:
-                        self.logger.warning(f"Could not find unique filename for {filename_base} after 100 tries. Discarding image.")
-                    else:
-                        with open(save_path, "wb") as f:
-                            f.write(image_bytes)
-                        self.logger.info(f"GiftOps: {log_prefix} - Saved captcha image as {os.path.basename(save_path)}")
-
-                except Exception as save_err:
-                    self.logger.exception(f"GiftOps: Error saving captcha image ({filename_base}): {save_err}")
-
-        self.logger.info(f"GiftOps: Final status for FID {player_id} / Code '{giftcode}': {status}")
+            self.processing_stats["total_processing_time"] += time.monotonic() - start
+            self.logger.info("GiftOps: FID %s code %s completed: %s", player_id, giftcode, status)
         return status
     
     async def scan_historical_messages(self, channel: discord.TextChannel, alliance_id: int) -> dict:
@@ -1870,6 +1259,9 @@ class GiftOperations(commands.Cog):
                 
                 # Get test FID for validation
                 test_fid, fid_source = await self.get_validation_fid()
+                if test_fid is None:
+                    self.logger.warning("GiftOps: no eligible member with known state; validation deferred")
+                    return
                 self.logger.info(f"GiftOps: Using {fid_source} FID {test_fid} for periodic validation.")
                 
                 codes_checked = 0
@@ -1886,7 +1278,7 @@ class GiftOperations(commands.Cog):
                         self.logger.info(f"GiftOps: Periodically validating code '{giftcode}' (current status: {current_status})")
                         
                         # Check the code with test FID
-                        status = await self.claim_giftcode_rewards_wos(test_fid, giftcode)
+                        status = await self.claim_giftcode_rewards_wos(test_fid, giftcode, skip_cache=True)
                         codes_checked += 1
                         
                         if status in ["TIME_ERROR", "CDK_NOT_FOUND", "USAGE_LIMIT"]: # Code is now invalid
@@ -1894,7 +1286,6 @@ class GiftOperations(commands.Cog):
                             
                             self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (giftcode,))
                             # Clear redemption status for the test fid
-                            self.cursor.execute("DELETE FROM user_giftcodes WHERE giftcode = ? AND fid = ?", (giftcode, test_fid))
                             self.conn.commit()
                             
                             codes_invalidated += 1
@@ -1929,6 +1320,7 @@ class GiftOperations(commands.Cog):
                                 self.logger.info(f"GiftOps: Code '{giftcode}' confirmed valid. Updating status to 'validated'.")
                                 self.cursor.execute("UPDATE gift_codes SET validation_status = 'validated' WHERE giftcode = ? AND validation_status = 'pending'", (giftcode,))
                                 self.conn.commit()
+                                await self._process_auto_use(giftcode)
                                 
                                 # Send to API if newly validated
                                 if hasattr(self, 'api') and self.api:
@@ -2159,242 +1551,38 @@ class GiftOperations(commands.Cog):
             if interaction:
                 await interaction.followup.send(f"❌ 重試檢查失敗: {str(e)}", ephemeral=True)
 
-    async def fetch_captcha(self, player_id, session=None):
-        """Fetch a captcha image for a player ID."""
-        if session is None:
-            session = requests.Session()
-            session.mount("https://", HTTPAdapter(max_retries=self.retry_config))
-        
-        data_to_encode = {
-            "fid": player_id,
-            "time": f"{int(datetime.now().timestamp() * 1000)}",
-            "init": "0"
-        }
-        data = self.encode_data(data_to_encode)
-        
-        try:
-            response = session.post(
-                self.wos_captcha_url,
-                headers=self.wos_api_headers,
-                data=data,
-            )
-            
-            if response.status_code == 200:
-                captcha_data = response.json()
-                if captcha_data.get("code") == 1 and captcha_data.get("msg") == "CAPTCHA GET TOO FREQUENT.":
-                    return None, "CAPTCHA_TOO_FREQUENT"
-                    
-                if "data" in captcha_data and "img" in captcha_data["data"]:
-                    return captcha_data["data"]["img"], None
-            
-            return None, "CAPTCHA_FETCH_ERROR"
-        except Exception as e:
-            self.logger.exception(f"Error fetching captcha: {e}")
-            return None, f"CAPTCHA_EXCEPTION: {str(e)}"
 
     async def show_ocr_settings(self, interaction: discord.Interaction):
-            """Show OCR settings menu."""
-            try:
-                # Permission already checked by check_permission in button callback
-                self.settings_cursor.execute("SELECT enabled, save_images FROM ocr_settings ORDER BY id DESC LIMIT 1")
-                ocr_settings = self.settings_cursor.fetchone()
+        # Keep the old callback route stable, but expose only current-guild diagnostics.
+        if not await check_permission(interaction, admin_only=True):
+            return
+        gid = interaction.guild_id
+        if not gid:
+            return
+        rows = self.alliance_cursor.execute(
+            "SELECT alliance_id, name FROM alliance_list WHERE discord_server_id = ?", (gid,)
+        ).fetchall()
+        enabled = {str(r[0]) for r in self.cursor.execute(
+            "SELECT alliance_id FROM giftcodecontrol WHERE status = 1"
+        ).fetchall()}
+        lines = []
+        with closing(sqlite3.connect("file:db/users.sqlite?mode=ro", uri=True)) as db:
+            for aid, name in rows:
+                kids = [r[0] for r in db.execute("SELECT kid FROM users WHERE alliance = ?", (str(aid),))]
+                known = sum(normalize_state(k) is not None for k in kids)
+                states = sorted({normalize_state(k) for k in kids if normalize_state(k) is not None})
+                state_text = ", ".join(map(str, states)) or "未設定"
+                lines.append(f"**{name}（聯盟 ID：{aid}）**｜自動兌換：{'開啟' if str(aid) in enabled else '關閉'}"
+                             f"｜州別已知 {known}/{len(kids)}｜州：{state_text}")
+        embed = discord.Embed(title="🎁 禮品碼兌換診斷",
+            description="新版 API 需要玩家 FID 與實際州別，不再使用 CAPTCHA。\n確認為單州聯盟時，可填補缺失州別；現有有效州別不會被覆寫。\n\n" +
+                        ("\n".join(lines)[:3500] or "此伺服器尚無聯盟。"),
+            color=discord.Color.blue())
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, view=RedemptionDiagnosticsView(self, gid), ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=RedemptionDiagnosticsView(self, gid), ephemeral=True)
 
-                if not ocr_settings:
-                    self.logger.warning("No OCR settings found in DB, inserting defaults.")
-                    self.settings_cursor.execute("INSERT INTO ocr_settings (enabled, save_images) VALUES (1, 0)")
-                    self.settings_conn.commit()
-                    ocr_settings = (1, 0)
-
-                enabled, save_images_setting = ocr_settings
-                current_test_fid = self.get_test_fid()
-
-                onnx_available = False
-                solver_status_msg = "N/A"
-                if self.captcha_solver:
-                    if self.captcha_solver.is_initialized:
-                        onnx_available = True
-                        solver_status_msg = "Initialized & Ready"
-                    elif hasattr(self.captcha_solver, 'is_initialized'):
-                        onnx_available = True
-                        solver_status_msg = "Initialization Failed (Check Logs)"
-                    else:
-                        solver_status_msg = "Error (Instance missing flags)"
-                else:
-                    try:
-                        import onnxruntime
-                        onnx_available = True
-                        solver_status_msg = "Disabled or Init Failed"
-                    except ImportError:
-                        onnx_available = False
-                        solver_status_msg = "onnxruntime library missing"
-
-                save_options_text = {
-                    0: "❌ None", 1: "⚠️ Failed Only", 2: "✅ Success Only", 3: "💾 All"
-                }
-                save_images_display = save_options_text.get(save_images_setting, f"Unknown ({save_images_setting})")
-
-                embed = discord.Embed(
-                    title="🔍 CAPTCHA Solver Settings (ONNX)",
-                    description=(
-                        f"Configure the automatic CAPTCHA solver for gift code redemption.\n\n"
-                        f"**Current Settings**\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🤖 **OCR Enabled:** {'✅ Yes' if enabled == 1 else '❌ No'}\n"
-                        f"💾 **Save CAPTCHA Images:** {save_images_display}\n"
-                        f"🆔 **Test FID:** `{current_test_fid}`\n"
-                        f"📦 **ONNX Runtime:** {'✅ Found' if onnx_available else '❌ Missing'}\n"
-                        f"⚙️ **Solver Status:** `{solver_status_msg}`\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    ),
-                    color=discord.Color.blue()
-                )
-
-                if not onnx_available:
-                    embed.add_field(
-                        name="⚠️ Missing Library",
-                        value=(
-                            "ONNX Runtime and required libraries are needed for CAPTCHA solving.\n"
-                            "The model files must be in the bot/models/ directory.\n"
-                            "Try installing dependencies:\n"
-                            "```pip install onnxruntime pillow numpy\n"
-                        ), inline=False
-                    )
-
-                stats_lines = []
-                stats_lines.append("**Captcha Solver (Raw Format):**")
-                ocr_calls = self.processing_stats['ocr_solver_calls']
-                ocr_valid = self.processing_stats['ocr_valid_format']
-                ocr_format_rate = (ocr_valid / ocr_calls * 100) if ocr_calls > 0 else 0
-                stats_lines.append(f"• Solver Calls: `{ocr_calls}`")
-                stats_lines.append(f"• Valid Format Returns: `{ocr_valid}` ({ocr_format_rate:.1f}%)")
-
-                stats_lines.append("\n**Redemption Process (Server Side):**")
-                submissions = self.processing_stats['captcha_submissions']
-                server_success = self.processing_stats['server_validation_success']
-                server_fail = self.processing_stats['server_validation_failure']
-                total_server_val = server_success + server_fail
-                server_pass_rate = (server_success / total_server_val * 100) if total_server_val > 0 else 0
-                stats_lines.append(f"• Captcha Submissions: `{submissions}`")
-                stats_lines.append(f"• Server Validation Success: `{server_success}`")
-                stats_lines.append(f"• Server Validation Failure: `{server_fail}`")
-                stats_lines.append(f"• Server Pass Rate: `{server_pass_rate:.1f}%`")
-
-                total_fids = self.processing_stats['total_fids_processed']
-                total_time = self.processing_stats['total_processing_time']
-                avg_time = (total_time / total_fids if total_fids > 0 else 0)
-                stats_lines.append(f"• Avg. FID Processing Time: `{avg_time:.2f}s` (over `{total_fids}` FIDs)")
-
-                embed.add_field(
-                    name="📊 Processing Statistics (Since Bot Start)",
-                    value="\n".join(stats_lines),
-                    inline=False
-                )
-
-                embed.add_field(
-                    name="⚠️ Important Note",
-                    value="Saving images (especially 'All') can consume significant disk space over time.",
-                    inline=False
-                )
-
-                view = OCRSettingsView(self, ocr_settings, onnx_available)
-
-                if interaction.response.is_done():
-                    try:
-                        await interaction.edit_original_response(embed=embed, view=view)
-                    except discord.NotFound:
-                        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-                    except Exception as e_edit:
-                        self.logger.exception(f"Error editing original response in show_ocr_settings: {e_edit}")
-                        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-                else:
-                    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-            except sqlite3.Error as db_err:
-                self.logger.exception(f"Database error in show_ocr_settings: {db_err}")
-                error_message = "❌ A database error occurred while loading OCR settings."
-                if interaction.response.is_done(): await interaction.followup.send(error_message, ephemeral=True)
-                else: await interaction.response.send_message(error_message, ephemeral=True)
-            except Exception as e:
-                self.logger.exception(f"Error showing OCR settings: {e}")
-                traceback.print_exc()
-                error_message = "❌ An unexpected error occurred while loading OCR settings."
-                if interaction.response.is_done():
-                    await interaction.followup.send(error_message, ephemeral=True)
-                else:
-                    await interaction.response.send_message(error_message, ephemeral=True)
-
-    async def update_ocr_settings(self, interaction, enabled=None, save_images=None):
-        """Update OCR settings in the database and reinitialize the solver if needed."""
-        try:
-            self.settings_cursor.execute("SELECT enabled, save_images FROM ocr_settings ORDER BY id DESC LIMIT 1")
-            current_settings = self.settings_cursor.fetchone()
-            if not current_settings:
-                current_settings = (1, 0)
-
-            current_enabled, current_save_images = current_settings
-
-            target_enabled = enabled if enabled is not None else current_enabled
-            target_save_images = save_images if save_images is not None else current_save_images
-
-            self.settings_cursor.execute("""
-                UPDATE ocr_settings SET enabled = ?, save_images = ?
-                WHERE id = (SELECT MAX(id) FROM ocr_settings)
-                """, (target_enabled, target_save_images))
-            if self.settings_cursor.rowcount == 0:
-                self.settings_cursor.execute("""
-                    INSERT INTO ocr_settings (enabled, save_images) VALUES (?, ?)
-                    """, (target_enabled, target_save_images))
-            self.settings_conn.commit()
-            self.logger.info(f"GiftOps: Updated OCR settings in DB -> Enabled={target_enabled}, SaveImages={target_save_images}")
-
-            message_suffix = "Settings updated."
-            reinitialize_solver = False
-
-            if enabled is not None and enabled != current_enabled:
-                reinitialize_solver = True
-                message_suffix = f"Solver has been {'enabled' if target_enabled == 1 else 'disabled'}."
-            
-            if save_images is not None and self.captcha_solver and self.captcha_solver.is_initialized:
-                self.captcha_solver.save_images_mode = target_save_images
-                self.logger.info(f"GiftOps: Updated live captcha_solver.save_images_mode to {target_save_images}")
-                if not reinitialize_solver:
-                    message_suffix = "Image saving preference updated."
-
-            if reinitialize_solver:
-                self.captcha_solver = None
-                if target_enabled == 1:
-                    self.logger.info("GiftOps: OCR is being enabled/reinitialized...")
-                    try:
-                        self.captcha_solver = GiftCaptchaSolver(save_images=target_save_images)
-                        if self.captcha_solver.is_initialized:
-                            self.logger.info("GiftOps: ONNX solver reinitialized successfully.")
-                            message_suffix += " Solver reinitialized."
-                        else:
-                            self.logger.error("GiftOps: ONNX solver FAILED to reinitialize.")
-                            message_suffix += " Solver reinitialization failed."
-                            self.captcha_solver = None
-                            return False, f"CAPTCHA solver settings updated. {message_suffix}"
-                    except ImportError as imp_err:
-                        self.logger.exception(f"GiftOps: ERROR - Reinitialization failed: Missing library {imp_err}")
-                        message_suffix += f" Solver initialization failed (Missing Library: {imp_err})."
-                        self.captcha_solver = None
-                        return False, f"CAPTCHA solver settings updated. {message_suffix}"
-                    except Exception as e:
-                        self.logger.exception(f"GiftOps: ERROR - Reinitialization failed: {e}")
-                        message_suffix += f" Solver initialization failed ({e})."
-                        self.captcha_solver = None
-                        return False, f"CAPTCHA solver settings updated. {message_suffix}"
-                else:
-                    self.logger.info("GiftOps: OCR disabled, solver instance removed/kept None.")
-
-            return True, f"CAPTCHA solver settings: {message_suffix}"
-
-        except sqlite3.Error as db_err:
-            self.logger.exception(f"Database error updating OCR settings: {db_err}")
-            return False, f"Database error updating OCR settings: {db_err}"
-        except Exception as e:
-            self.logger.exception(f"Unexpected error updating OCR settings: {e}")
-            return False, f"Unexpected error updating OCR settings: {e}"
 
     async def validate_gift_codes(self):
         try:
@@ -2414,15 +1602,13 @@ class GiftOperations(commands.Cog):
                     continue
 
                 self.logger.info(f"[validate_gift_codes] Validating code: {giftcode} (current DB status: {current_db_status})")
-                test_fid = self.get_test_fid()
-                status = await self.claim_giftcode_rewards_wos(test_fid, giftcode)
+                test_fid, _source = await self.get_validation_fid()
+                status = await self.claim_giftcode_rewards_wos(test_fid, giftcode, skip_cache=True)
 
                 if status in ["TIME_ERROR", "CDK_NOT_FOUND", "USAGE_LIMIT"]:
                     self.logger.info(f"[validate_gift_codes] Code {giftcode} found to be invalid with status: {status}. Updating DB.")
                     
                     self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (giftcode,))
-                    test_fid = self.get_test_fid()
-                    self.cursor.execute("DELETE FROM user_giftcodes WHERE giftcode = ? AND fid = ?", (giftcode, test_fid))
                     self.conn.commit()
                     
                     if hasattr(self, 'api') and self.api:
@@ -2471,8 +1657,8 @@ class GiftOperations(commands.Cog):
             self.logger.exception(f"Error in validate_gift_codes: {str(e)}")
 
     async def handle_success(self, message, giftcode):
-        test_fid = self.get_test_fid()
-        status = await self.claim_giftcode_rewards_wos(test_fid, giftcode)
+        test_fid, _source = await self.get_validation_fid()
+        status = await self.claim_giftcode_rewards_wos(test_fid, giftcode, skip_cache=True)
         
         if status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE"]:
             self.cursor.execute("SELECT 1 FROM gift_codes WHERE giftcode = ?", (giftcode,))
@@ -2496,8 +1682,8 @@ class GiftOperations(commands.Cog):
             await message.reply("Usage limit has been reached for this code.", mention_author=False)
 
     async def handle_already_received(self, message, giftcode):
-        test_fid = self.get_test_fid()
-        status = await self.claim_giftcode_rewards_wos(test_fid, giftcode)
+        test_fid, _source = await self.get_validation_fid()
+        status = await self.claim_giftcode_rewards_wos(test_fid, giftcode, skip_cache=True)
         
         if status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE"]:
             self.cursor.execute("SELECT 1 FROM gift_codes WHERE giftcode = ?", (giftcode,))
@@ -3348,8 +2534,8 @@ class GiftOperations(commands.Cog):
                 "└ Enable/disable auto-redemption of new valid gift codes\n\n"
                 "🔍 **Channel History Scan**\n"
                 "└ Trigger an on-demand scan of existing messages in a gift channel\n\n"
-                "⚙️ **CAPTCHA Settings**\n"
-                "└ Configure CAPTCHA-solver related settings and image saving\n"
+                "🎁 **兌換診斷**\n"
+                "└ 檢查各聯盟的自動兌換及玩家州別完整度\n"
                 "━━━━━━━━━━━━━━━━━━━━━━"
             ),
             color=discord.Color.blue()
@@ -4124,600 +3310,119 @@ class GiftOperations(commands.Cog):
         )
 
     async def use_giftcode_for_alliance(self, alliance_id, giftcode):
-        MEMBER_PROCESS_DELAY = 1.0
-        API_RATE_LIMIT_COOLDOWN = 60.0
-        CAPTCHA_CYCLE_COOLDOWN = 60.0
-        MAX_RETRY_CYCLES = 10
-
-        self.logger.info(f"\nGiftOps: Starting use_giftcode_for_alliance for Alliance {alliance_id}, Code {giftcode}")
-
-        try:
-            # Initialize error tracking for summary
-            error_summary = {}
-            
-            # Initial Setup (Get channel, alliance name)
-            # 1. 先取得聯盟名稱
-            self.alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-            name_result = self.alliance_cursor.fetchone()
-            
-            if not name_result:
-                self.logger.error(f"GiftOps: Could not find alliance {alliance_id}.")
-                return False
-            
-            alliance_name = name_result[0]
-            
-            # 2. 獲取聯盟所屬的 Guild ID（用於隔離檢查）
-            self.alliance_cursor.execute("SELECT discord_server_id FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-            guild_result = self.alliance_cursor.fetchone()
-            alliance_guild_id = guild_result[0] if guild_result else None
-            
-            if not alliance_guild_id:
-                self.logger.error(f"GiftOps: Could not find guild_id for alliance {alliance_name} (ID: {alliance_id})")
-                return False
-            
-            channel_id = None
-            channel_source = None
-            
-            # 先檢查全域頻道設定（必須與聯盟在同一個 Guild）
+        """Redeem a bound alliance even without a usable progress channel."""
+        channel = None
+        status_message = None
+        async def publish(embed):
+            nonlocal status_message
+            if channel is None:
+                return
             try:
-                # 使用 settings 連線而不是 cursor
-                with sqlite3.connect('db/settings.sqlite') as settings_conn:
-                    settings_cursor = settings_conn.cursor()
-                    settings_cursor.execute("SELECT global_gift_code_channel FROM botsettings WHERE id = 1")
-                    global_channel_result = settings_cursor.fetchone()
-                    
-                    if global_channel_result and global_channel_result[0]:
-                        global_channel_id = int(global_channel_result[0])
-                        # 檢查全域頻道是否與聯盟在同一個 Guild
-                        global_channel = self.bot.get_channel(global_channel_id)
-                        if global_channel and global_channel.guild and global_channel.guild.id == alliance_guild_id:
-                            channel_id = global_channel_id
-                            channel_source = "global"
-                            self.logger.info(f"GiftOps: Using global gift code channel {channel_id} for alliance {alliance_name} (Guild: {alliance_guild_id})")
-                        else:
-                            self.logger.info(f"GiftOps: Global channel {global_channel_id} is not in the same guild as alliance {alliance_name} (Alliance Guild: {alliance_guild_id}), skipping.")
-            except Exception as e:
-                self.logger.warning(f"GiftOps: Error checking global channel: {e}")
-                import traceback
-                self.logger.warning(f"GiftOps: Traceback: {traceback.format_exc()}")
-            
-            # 如果沒有全域頻道或全域頻道不在同一個 Guild，使用聯盟專屬頻道
-            if not channel_id:
-                try:
-                    self.alliance_cursor.execute("SELECT channel_id FROM alliancesettings WHERE alliance_id = ?", (alliance_id,))
-                    channel_result = self.alliance_cursor.fetchone()
-                    if channel_result and channel_result[0]:
-                        channel_id = channel_result[0]
-                        channel_source = "alliance"
-                        self.logger.info(f"GiftOps: Using alliance-specific channel {channel_id} for alliance {alliance_name}")
-                except Exception as e:
-                    self.logger.warning(f"GiftOps: Error checking alliance channel: {e}")
-            
-            if not channel_id:
-                self.logger.error(f"GiftOps: No channel configured for alliance {alliance_name}. Please set either a global channel (in the same guild) or alliance-specific channel.")
-                return False
-            
-            try:
-                channel = self.bot.get_channel(int(channel_id))
-            except Exception as e:
-                self.logger.error(f"GiftOps: Error getting channel object for ID {channel_id}: {e}")
-                return False
-            
-            if not channel:
-                self.logger.error(f"GiftOps: Bot cannot access {channel_source} channel {channel_id} for alliance {alliance_name}.")
-                return False
-            
-            # 最終 Guild 隔離檢查
-            if channel.guild.id != alliance_guild_id:
-                self.logger.error(f"GiftOps: Channel {channel_id} is in guild {channel.guild.id}, but alliance {alliance_name} is in guild {alliance_guild_id}. Guild isolation violated!")
-                return False
-            
-            self.logger.info(f"GiftOps: Successfully using {channel_source} channel #{channel.name} ({channel_id}) in guild {alliance_guild_id} for alliance {alliance_name}")
-
-            # Check if OCR is enabled
-            self.settings_cursor.execute("SELECT enabled FROM ocr_settings ORDER BY id DESC LIMIT 1")
-            ocr_settings_row = self.settings_cursor.fetchone()
-            ocr_enabled = ocr_settings_row[0] if ocr_settings_row else 0
-            
-            if not (ocr_enabled == 1 and self.captcha_solver):
-                error_embed = discord.Embed(
-                    title="❌ OCR/Captcha Solver Disabled",
-                    description=(
-                        f"**Gift Code:** `{giftcode}`\n"
-                        f"**Alliance:** `{alliance_name}`\n\n"
-                        f"⚠️ Gift code redemption requires the OCR/captcha solver to be enabled.\n"
-                        f"Please enable it first using the settings command."
-                    ),
-                    color=discord.Color.red()
-                )
-                await channel.send(embed=error_embed)
-                self.logger.info(f"GiftOps: Skipping alliance {alliance_id} - OCR disabled or solver not ready")
-                return False
-
-            # Check if this code has been validated before
-            self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,))
-            master_code_status_row = self.cursor.fetchone()
-            master_code_status = master_code_status_row[0] if master_code_status_row else None
-            final_invalid_reason_for_embed = None
-
-            if master_code_status == 'invalid':
-                self.logger.info(f"GiftOps: Code {giftcode} is already marked as 'invalid' in the database.")
-                final_invalid_reason_for_embed = "Code previously marked as invalid"
-            else:
-                # If not marked 'invalid' in master table, check with test FID if status is 'pending' or for other cached issues
-                test_fid = self.get_test_fid()
-                self.cursor.execute("SELECT status FROM user_giftcodes WHERE fid = ? AND giftcode = ?", (test_fid, giftcode))
-                validation_fid_status_row = self.cursor.fetchone()
-
-                if validation_fid_status_row:
-                    fid_status = validation_fid_status_row[0]
-                    if fid_status in ["TIME_ERROR", "CDK_NOT_FOUND", "USAGE_LIMIT"]:
-                        self.logger.info(f"GiftOps: Code {giftcode} known to be invalid via test FID (status: {fid_status}). Marking invalid.")
-                        self.mark_code_invalid(giftcode)
-                        if hasattr(self, 'api') and self.api:
-                            asyncio.create_task(self.api.remove_giftcode(giftcode, from_validation=True))
-                        
-                        reason_map_fid = {
-                            "TIME_ERROR": "Code has expired (TIME_ERROR)",
-                            "CDK_NOT_FOUND": "Code not found or incorrect (CDK_NOT_FOUND)",
-                            "USAGE_LIMIT": "Usage limit reached (USAGE_LIMIT)"
-                        }
-                        final_invalid_reason_for_embed = reason_map_fid.get(fid_status, f"Code invalid ({fid_status})")
-
-            if final_invalid_reason_for_embed:
-                error_embed = discord.Embed(
-                    title="❌ Gift Code Invalid",
-                    description=(
-                        f"**Gift Code Details**\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🎁 **Gift Code:** `{giftcode}`\n"
-                        f"🏰 **Alliance:** `{alliance_name}`\n"
-                        f"❌ **Status:** {final_invalid_reason_for_embed}\n"
-                        f"📝 **Action:** Code status is 'invalid' in database\n"
-                        f"⏰ **Time:** <t:{int(datetime.now().timestamp())}:R>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    ),
-                    color=discord.Color.red()
-                )
-                await channel.send(embed=error_embed)
-                return False
-
-            # Get Members
-            with sqlite3.connect('db/users.sqlite') as users_conn:
-                users_cursor = users_conn.cursor()
-                users_cursor.execute("SELECT fid, nickname FROM users WHERE alliance = ?", (str(alliance_id),))
-                members = users_cursor.fetchall()
-            if not members:
-                self.logger.info(f"GiftOps: No members found for alliance {alliance_id} ({alliance_name}).")
-                return False
-
-            total_members = len(members)
-            self.logger.info(f"GiftOps: Found {total_members} members for {alliance_name}.")
-
-            # Initialize State
-            processed_count = 0
-            success_count = 0
-            received_count = 0
-            failed_count = 0
-            successful_users = []
-            already_used_users = []
-            failed_users_dict = {}
-
-            retry_queue = []
-            active_members_to_process = []
-            
-            # Batch Processing
-            batch_results = []
-            batch_size = 10
-
-            # Check Cache & Populate Initial List
-            member_ids = [m[0] for m in members]
-            cached_member_statuses = self.batch_get_user_giftcode_status(giftcode, member_ids)
-
-            for fid, nickname in members:
-                if fid in cached_member_statuses:
-                    status = cached_member_statuses[fid]
-                    if status in ["SUCCESS", "RECEIVED", "SAME TYPE EXCHANGE"]:
-                        received_count += 1
-                        already_used_users.append(nickname)
-                    processed_count += 1
+                if status_message is None:
+                    status_message = await channel.send(embed=embed)
                 else:
-                    active_members_to_process.append((fid, nickname, 0))
-            self.logger.info(f"GiftOps: Pre-processed {len(cached_member_statuses)} members from cache. {len(active_members_to_process)} remaining.")
-
-            # Progress Embed
-            embed = discord.Embed(title=f"🎁 Gift Code Redemption: {giftcode}", color=discord.Color.blue())
-            def update_embed_description(include_errors=False):
-                from i18n_manager import _  # HOTFIX: Import _ in nested function scope
-                base_description = (
-                    f"{_('status_for_alliance', 'GIFT_CODE').format(name=alliance_name)}\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"{_('total_members', 'GIFT_CODE').format(count=total_members)}\n"
-                    f"{_('success_count', 'GIFT_CODE').format(count=success_count)}\n"
-                    f"{_('already_redeemed', 'GIFT_CODE').format(count=received_count)}\n"
-                    f"{_('retrying_count', 'GIFT_CODE').format(count=len(retry_queue))}\n"
-                    f"{_('failed_count', 'GIFT_CODE').format(count=failed_count)}\n"
-                    f"{_('processed_progress', 'GIFT_CODE').format(processed=processed_count, total=total_members)}\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                )
-                
-                if include_errors and failed_count > 0:
-                    non_success_errors = {k: v for k, v in error_summary.items() if k != "SUCCESS"}
-                    if non_success_errors:
-                        # Define user-friendly messages for each error type
-                        error_descriptions = {
-                            "TOO_POOR_SPEND_MORE": _("error_vip_too_low", "GIFT_CODE"),
-                            "TOO_SMALL_SPEND_MORE": _("error_furnace_too_low", "GIFT_CODE"),
-                            "TIMEOUT_RETRY": _("error_timeout", "GIFT_CODE"),
-                            "LOGIN_EXPIRED_MID_PROCESS": _("error_login_expired", "GIFT_CODE"),
-                            "LOGIN_FAILED": _("error_login_failed", "GIFT_CODE"),
-                            "ROLE_NOT_EXIST": _("error_role_not_exist", "GIFT_CODE"),
-                            "CAPTCHA_SOLVING_FAILED": _("error_captcha_failed", "GIFT_CODE"),
-                            "CAPTCHA_SOLVER_ERROR": _("error_captcha_solver", "GIFT_CODE"),
-                            "OCR_DISABLED": _("error_ocr_disabled", "GIFT_CODE"),
-                            "SIGN_ERROR": _("error_sign_error", "GIFT_CODE"),
-                            "ERROR": _("error_general", "GIFT_CODE"),
-                            "UNKNOWN_API_RESPONSE": _("error_unknown_response", "GIFT_CODE")
-                        }
-                        
-                        base_description += f"\n{_('error_breakdown', 'GIFT_CODE')}\n"
-                        
-                        # Build message for each error type
-                        for error_type, count in sorted(non_success_errors.items(), key=lambda x: x[1], reverse=True):
-                            if error_type in error_descriptions:
-                                base_description += error_descriptions[error_type].format(count=count) + "\n"
-                            else:
-                                # Handle any unexpected error types
-                                base_description += f"❗ **{count}** 位成員因狀態而失敗: {error_type}\n"
-                
-                return base_description
-            embed.description = update_embed_description()
-            try: status_message = await channel.send(embed=embed)
-            except Exception as e: self.logger.exception(f"GiftOps: Error sending initial status embed: {e}"); return False
-
-            # Main Processing Loop
-            last_embed_update = time.time()
-            code_is_invalid = False
-
-            while active_members_to_process or retry_queue:
-                if code_is_invalid:
-                    self.logger.info(f"GiftOps: Code {giftcode} detected as invalid, stopping redemption.")
-                    break
-                    
-                current_time = time.time()
-
-                # Dequeue Ready Retries
-                ready_to_retry = []
-                remaining_in_queue = []
-                for item in retry_queue:
-                    if current_time >= item[3]:
-                        ready_to_retry.append(item[:3])
-                    else:
-                        remaining_in_queue.append(item)
-                retry_queue = remaining_in_queue
-                active_members_to_process.extend(ready_to_retry)
-
-                if not active_members_to_process:
-                    if retry_queue:
-                        next_retry_ts = min(item[3] for item in retry_queue)
-                        wait_time = max(0.1, next_retry_ts - current_time)
-                        await asyncio.sleep(wait_time)
-                    else:
-                        break
-                    continue
-
-                # Process One Member
-                fid, nickname, current_cycle_count = active_members_to_process.pop(0)
-
-                self.logger.info(f"GiftOps: Processing FID {fid} ({nickname}), Cycle {current_cycle_count + 1}/{MAX_RETRY_CYCLES}")
-
-                response_status = "ERROR"
-                try:
-                    await asyncio.sleep(random.uniform(MEMBER_PROCESS_DELAY * 0.7, MEMBER_PROCESS_DELAY * 1.3))
-                    response_status = await self.claim_giftcode_rewards_wos(fid, giftcode)
-                except Exception as claim_err:
-                    self.logger.exception(f"GiftOps: Unexpected error during claim for {fid}: {claim_err}")
-                    response_status = "ERROR"
-
-                # Check if code is invalid
-                if response_status in ["TIME_ERROR", "CDK_NOT_FOUND", "USAGE_LIMIT"]:
-                    code_is_invalid = True
-                    self.logger.info(f"GiftOps: Code {giftcode} became invalid (status: {response_status}) while processing {fid}. Marking as invalid in DB.")
-                    
-                    # Mark as invalid
-                    self.mark_code_invalid(giftcode)
-                    
-                    if hasattr(self, 'api') and self.api:
-                        asyncio.create_task(self.api.remove_giftcode(giftcode, from_validation=True))
-
-                    reason_map_runtime = {
-                        "TIME_ERROR": "Code has expired (TIME_ERROR)",
-                        "CDK_NOT_FOUND": "Code not found or incorrect (CDK_NOT_FOUND)",
-                        "USAGE_LIMIT": "Usage limit reached (USAGE_LIMIT)"
-                    }
-                    status_reason_runtime = reason_map_runtime.get(response_status, f"Code invalid ({response_status})")
-                    
-                    embed.title = f"❌ Gift Code Invalid: {giftcode}" 
-                    embed.color = discord.Color.red()
-                    embed.description = (
-                        f"**Gift Code Redemption Halted**\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🎁 **Gift Code:** `{giftcode}`\n"
-                        f"🏰 **Alliance:** `{alliance_name}`\n"
-                        f"❌ **Reason:** {status_reason_runtime}\n"
-                        f"📝 **Action:** Code marked as invalid in database. Remaining members for this alliance will not be processed.\n"
-                        f"📊 **Processed before halt:** {processed_count}/{total_members}\n"
-                        f"⏰ **Time:** <t:{int(datetime.now().timestamp())}:R>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    )
-                    embed.clear_fields()
-
-                    try:
-                        await status_message.edit(embed=embed)
-                    except Exception as embed_edit_err:
-                        self.logger.warning(f"GiftOps: Failed to update progress embed to show code invalidation: {embed_edit_err}")
-                    
-                    if fid not in failed_users_dict:
-                        processed_count +=1 
-                        failed_count +=1
-                        failed_users_dict[fid] = (nickname, f"Led to code invalidation ({response_status})", current_cycle_count + 1)
-                    continue
-                
-                if response_status == "SIGN_ERROR":
-                    self.logger.error(f"GiftOps: Sign error detected (likely wrong encrypt key). Stopping redemption for alliance {alliance_id}.")
-                    
-                    embed.title = f"⚙️ Sign Error: {giftcode}"
-                    embed.color = discord.Color.red()
-                    embed.description = (
-                        f"**Bot Configuration Error**\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🎁 **Gift Code:** `{giftcode}`\n"
-                        f"🏰 **Alliance:** `{alliance_name}`\n"
-                        f"⚙️ **Reason:** Sign Error (check bot config/encrypt key)\n"
-                        f"📝 **Action:** Redemption stopped. Check bot configuration.\n"
-                        f"📊 **Processed before halt:** {processed_count}/{total_members}\n"
-                        f"⏰ **Time:** <t:{int(datetime.now().timestamp())}:R>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    )
-                    embed.clear_fields()
-                    
-                    try:
-                        await status_message.edit(embed=embed)
-                    except Exception as embed_edit_err:
-                        self.logger.warning(f"GiftOps: Failed to update progress embed for sign error: {embed_edit_err}")
-
-                    break
-
-                # Handle Response
-                mark_processed = False
-                add_to_failed = False
-                queue_for_retry = False
-                retry_delay = 0
-
-                if response_status == "SUCCESS":
-                    success_count += 1
-                    successful_users.append(nickname)
-                    batch_results.append((fid, giftcode, response_status))
-                    mark_processed = True
-                    # 成功時重置 ROLE_NOT_EXIST 計數，確保「連續」指連續失敗
-                    try:
-                        self.cursor.execute("DELETE FROM role_not_exist_tracking WHERE fid = ?", (fid,))
-                        self.conn.commit()
-                    except Exception:
-                        pass
-                elif response_status in ["RECEIVED", "SAME TYPE EXCHANGE"]:
-                    received_count += 1
-                    already_used_users.append(nickname)
-                    batch_results.append((fid, giftcode, response_status))
-                    mark_processed = True
-                    # 成功時重置 ROLE_NOT_EXIST 計數
-                    try:
-                        self.cursor.execute("DELETE FROM role_not_exist_tracking WHERE fid = ?", (fid,))
-                        self.conn.commit()
-                    except Exception:
-                        pass
-                elif response_status == "OCR_DISABLED":
-                    add_to_failed = True
-                    mark_processed = True
-                    fail_reason = "OCR Disabled"
-                    error_summary["OCR_DISABLED"] = error_summary.get("OCR_DISABLED", 0) + 1
-                elif response_status in ["SOLVER_ERROR", "CAPTCHA_FETCH_ERROR"]:
-                    add_to_failed = True
-                    mark_processed = True
-                    fail_reason = f"Solver Error ({response_status})"
-                    error_summary["CAPTCHA_SOLVER_ERROR"] = error_summary.get("CAPTCHA_SOLVER_ERROR", 0) + 1
-                elif response_status in ["LOGIN_FAILED", "ROLE_NOT_EXIST", "LOGIN_EXPIRED_MID_PROCESS", "ERROR", "UNKNOWN_API_RESPONSE"]:
-                    add_to_failed = True
-                    mark_processed = True
-                    fail_reason = f"Processing Error ({response_status})"
-                    error_summary[response_status] = error_summary.get(response_status, 0) + 1
-                    # 角色不存在時，連續兩次才從資料庫移除該 FID
-                    if response_status == "ROLE_NOT_EXIST":
-                        try:
-                            self.cursor.execute(
-                                "INSERT INTO role_not_exist_tracking (fid, fail_count) VALUES (?, 1) "
-                                "ON CONFLICT(fid) DO UPDATE SET fail_count = fail_count + 1",
-                                (fid,)
-                            )
-                            self.conn.commit()
-                            row = self.cursor.execute(
-                                "SELECT fail_count FROM role_not_exist_tracking WHERE fid = ?", (fid,)
-                            ).fetchone()
-                            fail_count = row[0] if row else 0
-                            if fail_count >= 2:
-                                with sqlite3.connect('db/users.sqlite') as users_conn:
-                                    users_conn.execute("DELETE FROM users WHERE fid = ?", (fid,))
-                                    users_conn.commit()
-                                self.cursor.execute("DELETE FROM role_not_exist_tracking WHERE fid = ?", (fid,))
-                                self.conn.commit()
-                                self.logger.info(f"GiftOps: Removed FID {fid} ({nickname}) from users table (role not exist x2).")
-                            else:
-                                self.logger.info(f"GiftOps: FID {fid} ({nickname}) role not exist (1/2), will remove on next occurrence.")
-                        except Exception as del_err:
-                            self.logger.exception(f"GiftOps: Failed to handle ROLE_NOT_EXIST for FID {fid}: {del_err}")
-                elif response_status == "TIMEOUT_RETRY":
-                    queue_for_retry = True
-                    retry_delay = API_RATE_LIMIT_COOLDOWN
-                    fail_reason = "API Rate Limited"
-                    if current_cycle_count + 1 >= MAX_RETRY_CYCLES: # Track as error if this is the final attempt
-                        error_summary["TIMEOUT_RETRY"] = error_summary.get("TIMEOUT_RETRY", 0) + 1
-                elif response_status == "TOO_POOR_SPEND_MORE":
-                    add_to_failed = True
-                    mark_processed = True
-                    fail_reason = "VIP level too low"
-                    error_summary["TOO_POOR_SPEND_MORE"] = error_summary.get("TOO_POOR_SPEND_MORE", 0) + 1
-                elif response_status == "TOO_SMALL_SPEND_MORE":
-                    add_to_failed = True
-                    mark_processed = True
-                    fail_reason = "Furnace level too low"
-                    error_summary["TOO_SMALL_SPEND_MORE"] = error_summary.get("TOO_SMALL_SPEND_MORE", 0) + 1
-                elif response_status in ["CAPTCHA_INVALID", "MAX_CAPTCHA_ATTEMPTS_REACHED", "OCR_FAILED_ATTEMPT"]:
-                    if current_cycle_count + 1 < MAX_RETRY_CYCLES:
-                        queue_for_retry = True
-                        retry_delay = CAPTCHA_CYCLE_COOLDOWN
-                        fail_reason = "Captcha Cycle Failed"
-                        self.logger.info(f"GiftOps: FID {fid} failed captcha cycle {current_cycle_count + 1}. Queuing for retry cycle {current_cycle_count + 2} in {retry_delay}s.")
-                    else:
-                        add_to_failed = True
-                        mark_processed = True
-                        fail_reason = f"Failed after {MAX_RETRY_CYCLES} captcha cycles (Last Status: {response_status})"
-                        self.logger.info(f"GiftOps: Max ({MAX_RETRY_CYCLES}) retry cycles reached for FID {fid}. Marking as failed.")
-                        # Track based on error type
-                        if response_status in ["CAPTCHA_INVALID", "MAX_CAPTCHA_ATTEMPTS_REACHED"]:
-                            error_summary["CAPTCHA_SOLVING_FAILED"] = error_summary.get("CAPTCHA_SOLVING_FAILED", 0) + 1
-                        else:  # OCR_FAILED_ATTEMPT
-                            error_summary["CAPTCHA_SOLVER_ERROR"] = error_summary.get("CAPTCHA_SOLVER_ERROR", 0) + 1
-                else:
-                    add_to_failed = True
-                    mark_processed = True
-                    fail_reason = f"Unhandled status: {response_status}"
-                    error_summary[response_status] = error_summary.get(response_status, 0) + 1
-
-                # Update State Based on Outcome
-                if mark_processed:
-                    processed_count += 1
-                    if add_to_failed:
-                        failed_count += 1
-                        cycle_failed_on = current_cycle_count + 1 if response_status not in ["CAPTCHA_INVALID", "MAX_CAPTCHA_ATTEMPTS_REACHED", "OCR_FAILED_ATTEMPT"] or (current_cycle_count + 1 >= MAX_RETRY_CYCLES) else MAX_RETRY_CYCLES
-                        failed_users_dict[fid] = (nickname, fail_reason, cycle_failed_on)
-                
-                if queue_for_retry:
-                    retry_after_ts = time.time() + retry_delay
-                    cycle_for_next_retry = current_cycle_count + 1 if response_status in ["CAPTCHA_INVALID", "MAX_CAPTCHA_ATTEMPTS_REACHED", "OCR_FAILED_ATTEMPT"] else current_cycle_count
-                    retry_queue.append((fid, nickname, cycle_for_next_retry, retry_after_ts))
-                
-                # Batch process results when reaching batch size
-                if len(batch_results) >= batch_size:
-                    self.batch_process_alliance_results(batch_results)
-                    batch_results = []
-
-                # Update Embed Periodically
-                current_time = time.time()
-                if current_time - last_embed_update > 5 and not code_is_invalid:
-                    embed.description = update_embed_description()
-                    try:
-                        await status_message.edit(embed=embed)
-                        last_embed_update = current_time
-                    except Exception as embed_edit_err:
-                        self.logger.warning(f"GiftOps: WARN - Failed to edit progress embed: {embed_edit_err}")
-
-            # Final Embed Update
-            if not code_is_invalid:
-                from i18n_manager import _  # Import _ for this scope
-                self.logger.info(f"GiftOps: Alliance {alliance_id} processing loop finished. Preparing final update.")
-                final_title = _("process_complete", "GIFT_CODE").format(code=giftcode)
-                final_color = discord.Color.green() if failed_count == 0 and total_members > 0 else \
-                              discord.Color.orange() if success_count > 0 or received_count > 0 else \
-                              discord.Color.red()
-                if total_members == 0:
-                    final_title = _("no_members_to_process", "GIFT_CODE").format(code=giftcode)
-                    final_color = discord.Color.light_grey()
-                
-                # Count active members to handle potential race conditions or missing members
-                processed_total = processed_count
-                if processed_total < total_members:
-                    # This handles the "86/87" case where a member might be missing from processing loop
-                    skipped_count = total_members - processed_total
-                    self.logger.warning(f"GiftOps: Discrepancy in processed count. Total: {total_members}, Processed: {processed_total}. Missing: {skipped_count}")
-                    # We don't add to failed, but log it. It's likely a race condition or list modification.
-                    # To make the embed look correct (total=processed), we can just update the description
-                    pass
-
-                embed.title = final_title
-                embed.color = final_color
-                embed.description = update_embed_description(include_errors=True)
-
-                try:
                     await status_message.edit(embed=embed)
-                    self.logger.info(f"GiftOps: Successfully edited final status embed for alliance {alliance_id}.")
-                except discord.NotFound:
-                    self.logger.warning(f"GiftOps: WARN - Failed to edit final progress embed for alliance {alliance_id}: Original message not found.")
-                except discord.Forbidden:
-                    self.logger.warning(f"GiftOps: WARN - Failed to edit final progress embed for alliance {alliance_id}: Missing permissions.")
-                except Exception as final_embed_err:
-                    self.logger.exception(f"GiftOps: WARN - Failed to edit final progress embed for alliance {alliance_id}: {final_embed_err}")
-            
-            summary_lines = [
-                "\n",
-                "--- Redemption Summary Start ---",
-                f"Alliance: {alliance_name} ({alliance_id})",
-                f"Gift Code: {giftcode}",
-            ]
+            except Exception as exc:
+                self.logger.warning("GiftOps: progress post failed; redemption continues: %s", type(exc).__name__)
+        try:
+            row = self.alliance_cursor.execute(
+                "SELECT name, discord_server_id FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
+            ).fetchone()
+            if not row or not row[1] or int(row[1]) <= 0 or not self.bot.get_guild(int(row[1])):
+                self.logger.error("GiftOps: alliance %s has no valid current guild; redemption refused", alliance_id)
+                return False
+            alliance_name, guild_id = row[0], int(row[1])
+            # Channel availability must never control reward eligibility. Strictly
+            # validate ownership of every possible progress channel before posting.
+            candidate_ids = []
             try:
-                master_status_log = self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,)).fetchone()
-                summary_lines.append(f"Master Code Status at Log Time: {master_status_log[0] if master_status_log else 'NOT_FOUND_IN_DB'}")
-            except Exception as e_log:
-                summary_lines.append(f"Master Code Status at Log Time: Error fetching - {e_log}")
-
-            summary_lines.extend([
-                f"Run Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                "------------------------",
-                f"Total Members: {total_members}",
-                f"Successful: {success_count}",
-                f"Already Redeemed: {received_count}",
-                f"Failed: {failed_count}",
-                "------------------------",
-            ])
-
-            if successful_users:
-                summary_lines.append(f"\nSuccessful Users ({len(successful_users)}):")
-                summary_lines.extend(successful_users)
-
-            if already_used_users:
-                summary_lines.append(f"\nAlready Redeemed Users ({len(already_used_users)}):")
-                summary_lines.extend(already_used_users)
-
-            final_failed_log_details = []
-            if code_is_invalid and retry_queue:
-                 for f_fid, f_nick, f_cycle, _ in retry_queue:
-                     if f_fid not in failed_users_dict:
-                         final_failed_log_details.append(f"- {f_nick} ({f_fid}): Halted in retry (Next Cycle: {f_cycle})")
-            
-            for fid_failed, (nick_failed, reason_failed, cycles_attempted) in failed_users_dict.items():
-                final_failed_log_details.append(f"- {nick_failed} ({fid_failed}): {reason_failed} (Cycles Attempted: {cycles_attempted})")
-            
-            if final_failed_log_details:
-                summary_lines.append(f"\nFailed Users ({len(final_failed_log_details)}):")
-                summary_lines.extend(final_failed_log_details)
-
-            summary_lines.append("--- Redemption Summary End ---\n")
-            summary_log_message = "\n".join(summary_lines)
-            self.logger.info(summary_log_message)
-            
-            # Process any remaining batch results
-            if batch_results:
-                self.batch_process_alliance_results(batch_results)
-                batch_results = []
-            
-            return True
-        
-        except Exception as e:
-            import traceback
-            self.logger.exception(f"GiftOps: UNEXPECTED ERROR in use_giftcode_for_alliance for {alliance_id}/{giftcode}: {str(e)}")
-            self.logger.exception(f"Traceback: {traceback.format_exc()}")
-            try:
-                if 'channel' in locals() and channel: await channel.send(f"⚠️ An unexpected error occurred processing `{giftcode}` for {alliance_name}.")
-            except Exception: pass
+                with closing(sqlite3.connect("file:db/settings.sqlite?mode=ro", uri=True)) as settings:
+                    r = settings.execute("SELECT global_gift_code_channel FROM botsettings WHERE id = 1").fetchone()
+                    if r and r[0]:
+                        candidate_ids.append(r[0])
+            except sqlite3.Error:
+                self.logger.warning("GiftOps: global progress-channel setting unavailable")
+            r = self.alliance_cursor.execute(
+                "SELECT channel_id FROM alliancesettings WHERE alliance_id = ?", (alliance_id,)
+            ).fetchone()
+            if r and r[0]:
+                candidate_ids.append(r[0])
+            for cid in candidate_ids:
+                try:
+                    candidate = self.bot.get_channel(int(cid))
+                    if candidate and getattr(getattr(candidate, "guild", None), "id", None) == guild_id:
+                        channel = candidate
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if not channel:
+                self.logger.warning("GiftOps: alliance %s has no reachable same-guild progress channel; continuing", alliance_id)
+            code_row = self.cursor.execute("SELECT validation_status FROM gift_codes WHERE giftcode = ?", (giftcode,)).fetchone()
+            if code_row and code_row[0] == "invalid":
+                self.logger.warning("GiftOps: stored invalid code %s; administrator revalidation required", giftcode)
+                return False
+            with closing(sqlite3.connect("file:db/users.sqlite?mode=ro", uri=True, timeout=10)) as db:
+                members = db.execute("SELECT fid, nickname FROM users WHERE alliance = ? ORDER BY fid", (str(alliance_id),)).fetchall()
+            if not members:
+                self.logger.warning("GiftOps: no members in alliance %s", alliance_id)
+                return False
+            total = len(members)
+            success = already = failed = processed = 0
+            failures = {}
+            stop_reason = None
+            def summary(final=False):
+                title = "🎁 禮品碼兌換中"
+                if final:
+                    title = "✅ 禮品碼兌換完成" if processed == total and failed == 0 else "⚠️ 禮品碼兌換未完全成功"
+                desc = (f"聯盟：{alliance_name}\n禮品碼：`{giftcode}`\n"
+                        f"處理進度：{processed}/{total}\n成功：{success}｜已兌換：{already}｜失敗：{failed}")
+                if failures:
+                    desc += "\n\n失敗原因：\n" + "\n".join(f"{k}: {v}" for k, v in sorted(failures.items()))
+                if stop_reason:
+                    desc += f"\n停止原因：{stop_reason}；尚未處理 {total-processed} 人。"
+                color = discord.Color.blue() if not final else (discord.Color.green() if failed == 0 and processed == total else discord.Color.orange())
+                return discord.Embed(title=title, description=desc, color=color)
+            await publish(summary())
+            last_update = time.monotonic()
+            for fid, nickname in members:
+                # Scope checked again immediately before each API submission.
+                cached = self.cursor.execute("SELECT status FROM user_giftcodes WHERE fid = ? AND giftcode = ?", (fid, giftcode)).fetchone()
+                if cached and cached[0] in SUCCESS_STATUSES:
+                    already += 1
+                    processed += 1
+                    continue
+                status = "ERROR"
+                # Bound retries. No repeated sign/access denials or state probing.
+                for attempt in range(3):
+                    await asyncio.sleep(1)
+                    status = await self.claim_giftcode_rewards_wos(fid, giftcode, expected_alliance_id=alliance_id)
+                    if status not in RETRYABLE_STATUSES or attempt == 2:
+                        break
+                    await asyncio.sleep(60 if status == "TIMEOUT_RETRY" else 5)
+                processed += 1
+                if status == "SUCCESS":
+                    success += 1
+                elif status in SUCCESS_STATUSES:
+                    already += 1
+                else:
+                    failed += 1
+                    failures[status] = failures.get(status, 0) + 1
+                # A member's state mismatch/absence must not delete the player or
+                # establish global code invalidity. Halt for service-wide failures.
+                if status in {"SIGN_ERROR", "ACCESS_DENIED"} or status in INVALID_CODE_STATUSES:
+                    stop_reason = status
+                    break
+                if time.monotonic() - last_update >= 5:
+                    await publish(summary())
+                    last_update = time.monotonic()
+            if success or already:
+                self.batch_update_gift_codes_validation([giftcode])
+            await publish(summary(final=True))
+            self.logger.info("Redemption Summary: alliance=%s code=%s total=%s processed=%s success=%s already=%s failed=%s reasons=%s stop=%s",
+                             alliance_id, giftcode, total, processed, success, already, failed, failures, stop_reason)
+            return processed == total and failed == 0
+        except Exception:
+            self.logger.exception("GiftOps: redemption failed for alliance %s", alliance_id)
             return False
 
 class CreateGiftCodeModal(discord.ui.Modal):
@@ -4884,80 +3589,6 @@ class DeleteGiftCodeModal(discord.ui.Modal, title="Delete Gift Code"):
         
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-class TestFIDModal(discord.ui.Modal, title="Change Test FID"):
-    def __init__(self, cog):
-        super().__init__()
-        self.cog = cog
-        
-        try:
-            self.cog.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
-            result = self.cog.settings_cursor.fetchone()
-            current_fid = result[0] if result else "244886619"
-        except Exception:
-            current_fid = "244886619"
-        
-        self.test_fid = discord.ui.TextInput(
-            label="Enter New Player ID (FID)",
-            placeholder="Example: 244886619",
-            default=current_fid,
-            required=True,
-            min_length=1,
-            max_length=20
-        )
-        self.add_item(self.test_fid)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            # Defer the response since we'll make an API call to validate
-            await interaction.response.defer(ephemeral=True)
-            
-            new_fid = self.test_fid.value.strip()
-            
-            if not new_fid.isdigit():
-                await interaction.followup.send("❌ Invalid FID format. Please enter a numeric FID.", ephemeral=True)
-                return
-            
-            is_valid, message = await self.cog.verify_test_fid(new_fid)
-            
-            if is_valid:
-                success = await self.cog.update_test_fid(new_fid)
-                
-                if success:
-                    embed = discord.Embed(
-                        title="✅ Test FID Updated",
-                        description=(
-                            f"**Test FID Configuration**\n"
-                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                            f"🆔 **FID:** `{new_fid}`\n"
-                            f"✅ **Status:** Validated\n"
-                            f"📝 **Action:** Updated in database\n"
-                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        ),
-                        color=discord.Color.green()
-                    )
-                    await interaction.followup.send(embed=embed, ephemeral=True)
-                    
-                    await self.cog.show_ocr_settings(interaction)
-                else:
-                    await interaction.followup.send("❌ Failed to update test FID in database. Check logs for details.", ephemeral=True)
-            else:
-                embed = discord.Embed(
-                    title="❌ Invalid Test FID",
-                    description=(
-                        f"**Test FID Validation**\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🆔 **FID:** `{new_fid}`\n"
-                        f"❌ **Status:** Invalid FID\n"
-                        f"📝 **Reason:** {message}\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    ),
-                    color=discord.Color.red()
-                )
-                await interaction.followup.send(embed=embed, ephemeral=True)
-                
-        except Exception as e:
-            self.cog.logger.exception(f"Error updating test FID: {e}")
-            await interaction.followup.send(f"❌ An error occurred: {str(e)}", ephemeral=True)
 
 class SimplifiedGiftView(discord.ui.View):
     def __init__(self, cog):
@@ -5401,7 +4032,7 @@ class SettingsMenuView(discord.ui.View):
         await self.cog.channel_history_scan(interaction)
     
     @discord.ui.button(
-        label="CAPTCHA Settings",
+        label="兌換診斷",
         style=discord.ButtonStyle.secondary,
         custom_id="captcha_settings",
         emoji="⚙️",
@@ -5421,443 +4052,59 @@ class SettingsMenuView(discord.ui.View):
     async def back_to_main_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.cog.show_gift_menu(interaction)
 
-class ClearCacheConfirmView(discord.ui.View):
-    def __init__(self, parent_cog):
-        super().__init__(timeout=60)
-        self.parent_cog = parent_cog
 
-    @discord.ui.button(label="Confirm Clear", style=discord.ButtonStyle.danger, emoji="✅")
-    async def confirm_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_permission(interaction, admin_only=True):
-            return
-        try: # Clear the user_giftcodes table
-            self.parent_cog.cursor.execute("DELETE FROM user_giftcodes")
-            deleted_count = self.parent_cog.cursor.rowcount
-            self.parent_cog.conn.commit()
-            
-            success_embed = discord.Embed(
-                title="✅ Redemption Cache Cleared",
-                description=f"Successfully deleted {deleted_count:,} redemption records.\n\nUsers can now attempt to redeem gift codes again.",
-                color=discord.Color.green()
-            )
-            
-            self.parent_cog.logger.info(f"Redemption cache cleared by user {interaction.user.id}: {deleted_count} records deleted")
-            
-            await interaction.response.edit_message(embed=success_embed, view=None)
-            
-        except Exception as e:
-            self.parent_cog.logger.exception(f"Error clearing redemption cache: {e}")
-            error_embed = discord.Embed(
-                title="❌ Error",
-                description=f"Failed to clear redemption cache: {str(e)}",
-                color=discord.Color.red()
-            )
-            try:
-                await interaction.response.edit_message(embed=error_embed, view=None)
-            except discord.InteractionResponded:
-                await interaction.followup.edit_message(interaction.message.id, embed=error_embed, view=None)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="❌")
-    async def cancel_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
-        cancel_embed = discord.Embed(
-            title="❌ Operation Cancelled",
-            description="Redemption cache was not cleared.",
-            color=discord.Color.blue()
-        )
-        await interaction.response.edit_message(embed=cancel_embed, view=None)
 
-    async def on_timeout(self):
-        """Handle timeout by disabling all buttons"""
-        for item in self.children:
-            item.disabled = True
-        try:
-            timeout_embed = discord.Embed(
-                title="⏰ Timeout",
-                description="Confirmation timed out. Redemption cache was not cleared.",
-                color=discord.Color.orange()
-            )
-        except:
-            pass
-
-class OCRSettingsView(discord.ui.View):
-    def __init__(self, cog, ocr_settings, onnx_available):
-        super().__init__(timeout=7200)
+class StateFillModal(discord.ui.Modal, title="填補缺失州別"):
+    def __init__(self, cog, guild_id):
+        super().__init__()
         self.cog = cog
-        self.enabled = ocr_settings[0]
-        self.save_images_setting = ocr_settings[1]
-        self.onnx_available = onnx_available
-        self.disable_controls = not onnx_available
+        self.guild_id = guild_id
+        self.alliance_id = discord.ui.TextInput(label="聯盟 ID（診斷畫面顯示）", required=True, max_length=20)
+        self.state = discord.ui.TextInput(label="已確認的實際州別", placeholder="例如 4534", required=True, max_length=8)
+        self.confirmation = discord.ui.TextInput(label="確認缺州別成員皆為此州，輸入「填補」", required=True, max_length=10)
+        for field in (self.alliance_id, self.state, self.confirmation):
+            self.add_item(field)
 
-        # Row 0: Enable/Disable Button, Test Button
-        self.enable_ocr_button_item = discord.ui.Button(
-            emoji="✅" if self.enabled == 1 else "🚫",
-            custom_id="enable_ocr", row=0,
-            label="Disable CAPTCHA Solver" if self.enabled == 1 else "Enable CAPTCHA Solver",
-            style=discord.ButtonStyle.danger if self.enabled == 1 else discord.ButtonStyle.success,
-            disabled=self.disable_controls
-        )
-        self.enable_ocr_button_item.callback = self.enable_ocr_button
-        self.add_item(self.enable_ocr_button_item)
-
-        self.test_ocr_button_item = discord.ui.Button(
-            label="Test CAPTCHA Solver", style=discord.ButtonStyle.secondary, emoji="🧪",
-            custom_id="test_ocr", row=0,
-            disabled=self.disable_controls
-        )
-        self.test_ocr_button_item.callback = self.test_ocr_button
-        self.add_item(self.test_ocr_button_item)
-
-        # Add the Change Test FID Button
-        self.change_test_fid_button_item = discord.ui.Button(
-            label="Change Test FID", style=discord.ButtonStyle.primary, emoji="🔄",
-            custom_id="change_test_fid", row=0,
-            disabled=self.disable_controls
-        )
-        self.change_test_fid_button_item.callback = self.change_test_fid_button
-        self.add_item(self.change_test_fid_button_item)
-
-        # Add the Clear Redemption Cache Button
-        self.clear_cache_button_item = discord.ui.Button(
-            label="Clear Redemption Cache", style=discord.ButtonStyle.danger, emoji="🗑️",
-            custom_id="clear_redemption_cache", row=1,
-            disabled=self.disable_controls
-        )
-        self.clear_cache_button_item.callback = self.clear_redemption_cache_button
-        self.add_item(self.clear_cache_button_item)
-
-        # Row 2: Image Save Select Menu
-        self.image_save_select_item = discord.ui.Select(
-            placeholder="Select Captcha Image Saving Option",
-            min_values=1, max_values=1, row=2, custom_id="image_save_select",
-            options=[
-                discord.SelectOption(label="Don't Save Any Images", value="0", description="Fastest, no disk usage"),
-                discord.SelectOption(label="Save Only Failed Captchas", value="1", description="For debugging server rejects"),
-                discord.SelectOption(label="Save Only Successful Captchas", value="2", description="To see what worked"),
-                discord.SelectOption(label="Save All Captchas (High Disk Usage!)", value="3", description="Comprehensive debugging")
-            ],
-            disabled=self.disable_controls
-        )
-        for option in self.image_save_select_item.options:
-            option.default = (str(self.save_images_setting) == option.value)
-        self.image_save_select_item.callback = self.image_save_select_callback
-        self.add_item(self.image_save_select_item)
-
-    async def change_test_fid_button(self, interaction: discord.Interaction):
-        """Handle the change test FID button click."""
-        if not await check_permission(interaction, admin_only=True):
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.guild_id != self.guild_id or not await check_permission(interaction, admin_only=True):
             return
-        if not self.onnx_available:
-            await interaction.response.send_message("❌ Required library (onnxruntime) is not installed or failed to load.", ephemeral=True)
+        aid = self.alliance_id.value.strip()
+        state = normalize_state(self.state.value)
+        if not aid.isascii() or not aid.isdecimal() or state is None or self.confirmation.value.strip() != "填補":
+            await interaction.response.send_message("請填寫有效聯盟 ID、州別及確認文字。", ephemeral=True)
             return
-        await interaction.response.send_modal(TestFIDModal(self.cog))
-
-    async def enable_ocr_button(self, interaction: discord.Interaction):
-        if not await check_permission(interaction, admin_only=True):
+        # Scope again at mutation time, not only when rendering the menu.
+        row = self.cog.alliance_cursor.execute(
+            "SELECT name FROM alliance_list WHERE alliance_id = ? AND discord_server_id = ?",
+            (aid, interaction.guild_id),
+        ).fetchone()
+        if not row:
+            await interaction.response.send_message("找不到此伺服器的指定聯盟，未變更任何資料。", ephemeral=True)
             return
-        if not self.onnx_available:
-            await interaction.response.send_message("❌ Required library (onnxruntime) is not installed or failed to load.", ephemeral=True)
-            return
-        
-        await interaction.response.defer(ephemeral=True)
-        new_enabled = 1 if self.enabled == 0 else 0
-        success, message = await self.cog.update_ocr_settings(interaction, enabled=new_enabled)
-        await self.cog.show_ocr_settings(interaction)
-
-    async def test_ocr_button(self, interaction: discord.Interaction):
-        if not await check_permission(interaction, admin_only=False):
-            return
-        logger = self.cog.logger
-        user_id = interaction.user.id
-        current_time = time.time()
-
-        if not self.onnx_available:
-            await interaction.response.send_message("❌ Required library (onnxruntime) is not installed or failed to load.", ephemeral=True)
-            return
-        if not self.cog.captcha_solver or not self.cog.captcha_solver.is_initialized:
-            await interaction.response.send_message("❌ CAPTCHA solver is not initialized. Ensure OCR is enabled.", ephemeral=True)
-            return
-
-        last_test_time = self.cog.test_captcha_cooldowns.get(user_id, 0)
-        if current_time - last_test_time < self.cog.test_captcha_delay:
-            remaining_time = int(self.cog.test_captcha_delay - (current_time - last_test_time))
-            await interaction.response.send_message(f"❌ Please wait {remaining_time} more seconds before testing again.", ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        logger.info(f"[Test Button] User {user_id} triggered test.")
-        self.cog.test_captcha_cooldowns[user_id] = current_time
-
-        captcha_image_base64 = None
-        image_bytes = None
-        error = None
-        captcha_code = None
-        success = False
-        method = "N/A"
-        confidence = 0.0
-        solve_duration = 0.0
-        test_fid = self.cog.get_test_fid()
-
         try:
-            logger.info(f"[Test Button] First logging in with test FID {test_fid}...")
-            session, response_stove_info = self.cog.get_stove_info_wos(player_id=test_fid)
-            
-            try:
-                player_info_json = response_stove_info.json()
-                if player_info_json.get("msg") != "success":
-                    logger.error(f"[Test Button] Login failed for test FID {test_fid}: {player_info_json.get('msg')}")
-                    await interaction.followup.send(f"❌ Login failed with test FID {test_fid}. Please check if the FID is valid.", ephemeral=True)
-                    return
-                logger.info(f"[Test Button] Successfully logged in with test FID {test_fid}")
-            except Exception as json_err:
-                logger.error(f"[Test Button] Error parsing login response: {json_err}")
-                await interaction.followup.send("❌ Error processing login response.", ephemeral=True)
-                return
-            
-            logger.info(f"[Test Button] Fetching captcha for test FID {test_fid} using established session...")
-            captcha_image_base64, error = await self.cog.fetch_captcha(test_fid, session=session)
-            logger.info(f"[Test Button] Captcha fetch result: Error='{error}', HasImage={captcha_image_base64 is not None}")
+            with closing(sqlite3.connect("db/users.sqlite", timeout=10)) as db:
+                changed = fill_missing_member_states(db, aid, state)
+            self.cog.logger.info("GiftOps: guild %s alliance %s filled %s unknown states with %s", interaction.guild_id, aid, changed, state)
+            await interaction.response.send_message(
+                f"已填補 **{row[0]}** 的 {changed} 名缺失州別成員為 {state}。既有有效州別保持不變；未自動觸發兌換。",
+                ephemeral=True)
+        except (sqlite3.Error, ValueError):
+            self.cog.logger.exception("GiftOps: state fill failed")
+            await interaction.response.send_message("填補失敗；請稍後重試或檢查資料庫。", ephemeral=True)
 
-            if error:
-                await interaction.followup.send(f"❌ Error fetching test captcha from the API: `{error}`", ephemeral=True)
-                return
 
-            if captcha_image_base64:
-                try:
-                    if captcha_image_base64.startswith("data:image"):
-                        img_b64_data = captcha_image_base64.split(",", 1)[1]
-                    else:
-                        img_b64_data = captcha_image_base64
-                    image_bytes = base64.b64decode(img_b64_data)
-                    logger.info("[Test Button] Successfully decoded base64 image.")
-                except Exception as decode_err:
-                    logger.error(f"[Test Button] Failed to decode base64 image: {decode_err}")
-                    await interaction.followup.send("❌ Failed to decode captcha image data.", ephemeral=True)
-                    return
-            else:
-                logger.error("[Test Button] Captcha fetch returned no image data.")
-                await interaction.followup.send("❌ Failed to retrieve captcha image data from API.", ephemeral=True)
-                return
+class RedemptionDiagnosticsView(discord.ui.View):
+    def __init__(self, cog, guild_id):
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.guild_id = guild_id
 
-            if image_bytes:
-                logger.info("[Test Button] Solving fetched captcha...")
-                start_solve_time = time.time()
-                captcha_code, success, method, confidence, _ = await self.cog.captcha_solver.solve_captcha(
-                    image_bytes, fid=f"test-{user_id}", attempt=0
-                )
-                solve_duration = time.time() - start_solve_time
-                log_confidence_str = f'{confidence:.2f}' if isinstance(confidence, float) else 'N/A'
-                logger.info(f"[Test Button] Solve result: Success={success}, Code='{captcha_code}', Method='{method}', Conf={log_confidence_str}. Duration: {solve_duration:.2f}s")
-            else:
-                 logger.error("[Test Button] Logic error: image_bytes is None before solving.")
-                 await interaction.followup.send("❌ Internal error before solving captcha.", ephemeral=True)
-                 return
-
-            confidence_str = f'{confidence:.2f}' if isinstance(confidence, float) else 'N/A'
-            embed = discord.Embed(
-                title="🧪 CAPTCHA Solver Test Results (ONNX)",
-                description=(
-                    f"**Test Summary**\n━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🤖 **OCR Success:** {'✅ Yes' if success else '❌ No'}\n"
-                    f"🔍 **Recognized Code:** `{captcha_code if success and captcha_code else 'N/A'}`\n"
-                    f"📊 **Confidence:** `{confidence_str}`\n"
-                    f"⏱️ **Solve Time:** `{solve_duration:.2f}s`\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                ), color=discord.Color.green() if success else discord.Color.red()
-            )
-
-            save_path_str = None
-            save_error_str = None
-            try:
-                self.cog.settings_cursor.execute("SELECT save_images FROM ocr_settings ORDER BY id DESC LIMIT 1")
-                save_setting_row = self.cog.settings_cursor.fetchone()
-                current_save_mode = save_setting_row[0] if save_setting_row else 0
-
-                should_save_img = False
-                save_tag = "UNKNOWN"
-                if success and current_save_mode in [2, 3]:
-                    should_save_img = True
-                    save_tag = captcha_code if captcha_code else "SUCCESS_NOCDE"
-                elif not success and current_save_mode in [1, 3]:
-                    should_save_img = True
-                    save_tag = "FAILED"
-
-                if should_save_img and image_bytes:
-                    logger.info(f"[Test Button] Attempting to save image based on mode {current_save_mode}. Status success={success}, tag='{save_tag}'")
-                    captcha_dir = self.cog.captcha_solver.captcha_dir
-                    safe_tag = re.sub(r'[\\/*?:"<>|]', '_', save_tag)
-                    timestamp = int(time.time())
-
-                    if success:
-                         base_filename = f"{safe_tag}.png"
-                    else:
-                         base_filename = f"FAIL_{safe_tag}_{timestamp}.png"
-
-                    test_path = os.path.join(captcha_dir, base_filename)
-
-                    counter = 1
-                    orig_path = test_path
-                    while os.path.exists(test_path) and counter <= 100:
-                        name, ext = os.path.splitext(orig_path)
-                        test_path = f"{name}_{counter}{ext}"
-                        counter += 1
-
-                    if counter > 100:
-                        save_error_str = f"Could not find unique filename for {base_filename} after 100 tries."
-                        logger.warning(f"[Test Button] {save_error_str}")
-                    else:
-                        os.makedirs(captcha_dir, exist_ok=True)
-                        with open(test_path, "wb") as f:
-                            f.write(image_bytes)
-                        save_path_str = os.path.basename(test_path)
-                        logger.info(f"[Test Button] Saved test captcha image to {test_path}")
-
-            except Exception as img_save_err:
-                logger.exception(f"[Test Button] Error saving test image: {img_save_err}")
-                save_error_str = f"Error during saving: {img_save_err}"
-
-            if save_path_str:
-                embed.add_field(name="📸 Captcha Image Saved", value=f"`{save_path_str}` in `{os.path.relpath(self.cog.captcha_solver.captcha_dir)}`", inline=False)
-            elif save_error_str:
-                embed.add_field(name="⚠️ Image Save Error", value=save_error_str, inline=False)
-
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            logger.info(f"[Test Button] Test completed for user {user_id}.")
-
-        except Exception as e:
-            logger.exception(f"[Test Button] UNEXPECTED Error during test for user {user_id}: {e}")
-            try:
-                await interaction.followup.send(f"❌ An unexpected error occurred during the test: `{e}`. Please check the bot logs.", ephemeral=True)
-            except Exception as followup_err:
-                logger.error(f"[Test Button] Failed to send final error followup to user {user_id}: {followup_err}")
-
-    async def clear_redemption_cache_button(self, interaction: discord.Interaction):
-        """Handle the clear redemption cache button click."""
-        if not await check_permission(interaction, admin_only=True):
+    @discord.ui.button(label="填補缺失州別", style=discord.ButtonStyle.primary, emoji="🌍")
+    async def fill_states(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild_id != self.guild_id or not await check_permission(interaction, admin_only=True):
             return
-        if not self.onnx_available:
-            await interaction.response.send_message("❌ Required library (onnxruntime) is not installed or failed to load.", ephemeral=True)
-            return
-
-        # Create confirmation embed
-        embed = discord.Embed(
-            title="⚠️ Clear Redemption Cache",
-            description=(
-                "This will **permanently delete** all gift code redemption records from the database.\n\n"
-                "**What this does:**\n"
-                "• Removes all entries from the `user_giftcodes` table\n"
-                "• Allows users to attempt redeeming gift codes again\n"
-                "• Useful for development testing and image collection\n\n"
-                "**Warning:** This action cannot be undone!"
-            ),
-            color=discord.Color.orange()
-        )
-
-        # Get current count for display
-        try:
-            self.cog.cursor.execute("SELECT COUNT(*) FROM user_giftcodes")
-            current_count = self.cog.cursor.fetchone()[0]
-            embed.add_field(
-                name="📊 Current Records",
-                value=f"{current_count:,} redemption records will be deleted",
-                inline=False
-            )
-        except Exception as e:
-            self.cog.logger.error(f"Error getting user_giftcodes count: {e}")
-            embed.add_field(
-                name="📊 Current Records", 
-                value="Unable to count records",
-                inline=False
-            )
-
-        # Create confirmation view
-        confirm_view = ClearCacheConfirmView(self.cog)
-        await interaction.response.send_message(embed=embed, view=confirm_view, ephemeral=True)
-
-    async def image_save_select_callback(self, interaction: discord.Interaction):
-        if not await check_permission(interaction, admin_only=True):
-            return
-        if not self.onnx_available:
-            await interaction.response.send_message("❌ Required library (onnxruntime) is not installed or failed to load.", ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True) 
-        
-        try:
-            selected_value = int(interaction.data["values"][0])
-        
-            success, message = await self.cog.update_ocr_settings(
-                interaction=interaction,
-                save_images=selected_value
-            )
-
-            if success:
-                self.save_images_setting = selected_value
-                for option in self.image_save_select_item.options:
-                    option.default = (str(self.save_images_setting) == option.value)
-            else:
-                await interaction.followup.send(f"❌ {message}", ephemeral=True)
-
-        except ValueError:
-            await interaction.followup.send("❌ Invalid selection value for image saving.", ephemeral=True)
-        except Exception as e:
-            self.cog.logger.exception("Error processing image save selection in OCRSettingsView.")
-            await interaction.followup.send("❌ An error occurred while updating image saving settings.", ephemeral=True)
-        
-        async def update_task(save_images_value):
-            self.cog.logger.info(f"Task started: Updating OCR save_images to {save_images_value}")
-            _success, _message = await self.cog.update_ocr_settings(
-                interaction=None,
-                save_images=save_images_value
-            )
-            self.cog.logger.info(f"Task finished: update_ocr_settings returned success={_success}, message='{_message}'")
-            return _success, _message
-
-        update_job = asyncio.create_task(update_task(selected_value))
-        initial_followup_message = "⏳ Your settings are being updated... Please wait."
-        try:
-            progress_message = await interaction.followup.send(initial_followup_message, ephemeral=True)
-        except discord.HTTPException as e:
-            self.cog.logger.error(f"Failed to send initial followup for image save: {e}")
-            return
-
-        try:
-            success, message_from_task = await asyncio.wait_for(update_job, timeout=60.0)
-        except asyncio.TimeoutError:
-            self.cog.logger.error("Timeout waiting for OCR settings update task to complete.")
-            await progress_message.edit(content="⌛️ Timed out waiting for settings to update. Please try again or check logs.")
-            return
-        except Exception as e_task:
-            self.cog.logger.exception(f"Exception in OCR settings update task: {e_task}")
-            await progress_message.edit(content=f"❌ An error occurred during the update: {e_task}")
-            return
-
-        if success:
-            self.cog.logger.info(f"OCR settings update successful: {message_from_task}")
-            self.cog.settings_cursor.execute("SELECT enabled, save_images FROM ocr_settings ORDER BY id DESC LIMIT 1")
-            ocr_settings_new = self.cog.settings_cursor.fetchone()
-            if ocr_settings_new:
-                self.save_images_setting = ocr_settings_new[1]
-                for option in self.image_save_select_item.options:
-                    option.default = (str(self.save_images_setting) == option.value)
-            
-            try:
-                new_embed = interaction.message.embeds[0] if interaction.message.embeds else None
-
-                await interaction.edit_original_response(
-                    content=None,
-                    embed=new_embed, 
-                    view=self
-                )
-                await progress_message.edit(content=f"✅ {message_from_task}")
-            except discord.NotFound:
-                 self.cog.logger.warning("Original message or progress message for OCR settings not found for final update.")
-            except Exception as e_edit_final:
-                 self.cog.logger.exception(f"Error editing messages after successful OCR settings update: {e_edit_final}")
-                 await progress_message.edit(content=f"✅ {message_from_task}\n⚠️ Couldn't fully refresh the view.")
-
-        else:
-            self.cog.logger.error(f"OCR settings update failed: {message_from_task}")
-            await progress_message.edit(content=f"❌ {message_from_task}")
+        await interaction.response.send_modal(StateFillModal(self.cog, self.guild_id))
 
 
 async def setup(bot):
