@@ -10,9 +10,8 @@ import aiohttp
 import ssl
 from discord.ext import tasks
 from utils.permissions import check_permission
-from utils.wos_api_headers import WOS_PLAYER_API_URL, wos_giftcode_api_post_headers
+from utils.member_management_v2 import MemberStore, RosterError
 
-SECRET = "tB87#kPtkxqOS2"
 
 class IDChannel(commands.Cog):
     def __init__(self, bot):
@@ -96,287 +95,36 @@ class IDChannel(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        try:
-            with sqlite3.connect('db/id_channel.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("SELECT channel_id, alliance_id FROM id_channels")
-                channels = cursor.fetchall()
-
-            invalid_channels = []
-            for channel_id, alliance_id in channels:
-                channel = self.bot.get_channel(channel_id)
-                if not channel:
-                    invalid_channels.append(channel_id)
-                    continue
-
-                async for message in channel.history(limit=None, after=datetime.utcnow() - timedelta(days=1)):
-                    if message.author.bot:
-                        continue
-
-                    has_bot_reaction = False
-                    for reaction in message.reactions:
-                        async for user in reaction.users():
-                            if user == self.bot.user:
-                                has_bot_reaction = True
-                                break
-                        if has_bot_reaction:
-                            break
-
-                    if has_bot_reaction:
-                        continue
-
-                    content = message.content.strip()
-                    if not content or not content.isdigit():
-                        continue
-
-                    fid = int(content)
-                    await self.process_fid(message, fid, alliance_id)
-
-            if invalid_channels:
-                with sqlite3.connect('db/id_channel.sqlite') as db:
-                    cursor = db.cursor()
-                    placeholders = ','.join('?' * len(invalid_channels))
-                    cursor.execute(f"""
-                        DELETE FROM id_channels 
-                        WHERE channel_id IN ({placeholders})
-                    """, invalid_channels)
-                    db.commit()
-
-            if not self.check_channels_loop.is_running():
-                self.check_channels_loop.start()
-
-        except Exception as e:
-            pass
+        # Do not replay old FID-only messages or delete channel configuration.
+        return
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        if message.author.bot or message.guild is None:
+            return
         try:
-            if message.author.bot or not message.guild:
+            with sqlite3.connect("db/id_channel.sqlite") as db:
+                row = db.execute("SELECT alliance_id FROM id_channels WHERE guild_id=? AND channel_id=?",
+                                 (message.guild.id, message.channel.id)).fetchone()
+            if row is None:
                 return
-
-            for reaction in message.reactions:
-                async for user in reaction.users():
-                    if user == self.bot.user:
-                        return
-
-            with sqlite3.connect('db/id_channel.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("SELECT alliance_id FROM id_channels WHERE channel_id = ?", (message.channel.id,))
-                channel_info = cursor.fetchone()
-            
-            if not channel_info:
+            parts = [part.strip() for part in message.content.split("|", 2)]
+            if len(parts) != 3:
+                await message.reply("請使用 `FID | 州別 | 遊戲暱稱` 格式，或使用 /add。", delete_after=20, mention_author=False)
                 return
-
-            alliance_id = channel_info[0]
-            content = message.content.strip()
-
-            if not content.isdigit():
-                await message.add_reaction('❌')
-                return
-
-            fid = int(content)
-            await self.process_fid(message, fid, alliance_id)
-
-        except Exception as e:
-            await message.add_reaction('❌')
+            fid, state, nickname = parts
+            MemberStore().add(message.guild.id, row[0], fid, nickname, state)
+            await message.add_reaction("✅")
+        except (RosterError, sqlite3.Error) as exc:
+            text = str(exc) if isinstance(exc, RosterError) else "暫時無法登記，請稍後重試。"
+            await message.reply(text, delete_after=20, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
 
     async def process_fid(self, message, fid, alliance_id):
-        try:
-            with sqlite3.connect('db/users.sqlite') as users_db:
-                cursor = users_db.cursor()
-                cursor.execute("SELECT alliance FROM users WHERE fid = ?", (fid,))
-                existing_alliance = cursor.fetchone()
-                
-                if existing_alliance:
-                    if existing_alliance[0] == alliance_id:
-                        await message.add_reaction('⚠️')
-                        await message.reply(f"This FID ({fid}) is already registered in this alliance!", delete_after=10)
-                        return
-                    else:
-                        with sqlite3.connect('db/alliance.sqlite') as alliance_db:
-                            alliance_cursor = alliance_db.cursor()
-                            alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (existing_alliance[0],))
-                            alliance_name = alliance_cursor.fetchone()
-                        
-                        await message.add_reaction('⚠️')
-                        await message.reply(
-                            f"This FID ({fid}) is already registered in another alliance: `{alliance_name[0] if alliance_name else 'Unknown Alliance'}`",
-                            delete_after=10
-                        )
-                        return
-
-            max_retries = 3
-            retry_delay = 60
-
-            for attempt in range(max_retries):
-                try:
-                    current_time = int(time.time() * 1000)
-                    form = f"fid={fid}&time={current_time}"
-                    sign = hashlib.md5((form + SECRET).encode('utf-8')).hexdigest()
-                    form = f"sign={sign}&{form}"
-                    headers = {'Content-Type': 'application/x-www-form-urlencoded'}
-
-                    ssl_context = ssl.create_default_context()
-                    ssl_context.check_hostname = False
-                    ssl_context.verify_mode = ssl.CERT_NONE
-
-                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_context)) as session:
-                        async with session.post(WOS_PLAYER_API_URL, headers=headers, data=form) as response:
-                            if response.status == 429:
-                                if attempt < max_retries - 1:
-                                    warning_embed = discord.Embed(
-                                        title="⚠️ API Rate Limit Reached",
-                                        description=(
-                                            f"Operation is on hold due to API rate limit.\n"
-                                            f"**Remaining Attempts:** `{max_retries - attempt - 1}`\n"
-                                            f"**Wait Time:** `60 seconds`\n\n"
-                                            f"Operation will continue automatically, please wait..."
-                                        ),
-                                        color=discord.Color.orange()
-                                    )
-                                    await message.reply(embed=warning_embed)
-                                    await asyncio.sleep(retry_delay)
-                                    continue
-                                else:
-                                    await message.add_reaction('❌')
-                                    await message.reply("Operation failed due to API rate limit. Please try again later.", delete_after=10)
-                                    return
-
-                            if response.status == 200:
-                                data = await response.json()
-
-                                if data.get('data'):
-                                    nickname = data['data'].get('nickname')
-                                    furnace_lv = data['data'].get('stove_lv', 0)
-                                    stove_lv_content = data['data'].get('stove_lv_content', None)
-                                    kid = data['data'].get('kid', None)
-                                    avatar_image = data['data'].get('avatar_image', None)
-
-                                    try:
-                                        with sqlite3.connect('db/users.sqlite') as users_db:
-                                            cursor = users_db.cursor()
-                                            cursor.execute("SELECT alliance FROM users WHERE fid = ?", (fid,))
-                                            if cursor.fetchone():
-                                                await message.add_reaction('⚠️')
-                                                await message.reply(f"This FID ({fid}) was added by another process!", delete_after=10)
-                                                return
-                                                
-                                            cursor.execute("""
-                                                INSERT INTO users (fid, nickname, furnace_lv, kid, stove_lv_content, alliance)
-                                                VALUES (?, ?, ?, ?, ?, ?)
-                                            """, (fid, nickname, furnace_lv, kid, stove_lv_content, alliance_id))
-                                            users_db.commit()
-                                    except sqlite3.IntegrityError:
-                                        await message.add_reaction('⚠️')
-                                        await message.reply(f"This FID ({fid}) was added by another process!", delete_after=10)
-                                        return
-
-                                    await message.add_reaction('✅')
-
-                                    if furnace_lv > 30:
-                                        furnace_level_name = self.level_mapping.get(furnace_lv, f"Level {furnace_lv}")
-                                    else:
-                                        furnace_level_name = f"Level {furnace_lv}"
-
-                                    success_embed = discord.Embed(
-                                        title=f"✅ Member Successfully Added",
-                                        description=(
-                                            "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                            f"**👤 Name:** `{nickname}`\n"
-                                            f"**🆔 FID:** `{fid}`\n"
-                                            f"**🔥 Furnace Level:** `{furnace_level_name}`\n"
-                                            f"**🌍 State:** `{kid}`\n"
-                                            "━━━━━━━━━━━━━━━━━━━━━━"
-                                        ),
-                                        color=discord.Color.green()
-                                    )
-
-                                    if avatar_image:
-                                        success_embed.set_image(url=avatar_image)
-                                    if isinstance(stove_lv_content, str) and stove_lv_content.startswith("http"):
-                                        success_embed.set_thumbnail(url=stove_lv_content)
-
-                                    await message.reply(embed=success_embed)
-
-                                    await self.log_action(
-                                        "ADD_MEMBER",
-                                        message.author.id,
-                                        message.guild.id,
-                                        {
-                                            "fid": fid,
-                                            "nickname": nickname,
-                                            "alliance_id": alliance_id,
-                                            "furnace_level": furnace_level_name
-                                        }
-                                    )
-                                    return
-                                else:
-                                    await message.add_reaction('❌')
-                                    await message.reply("No player found for this FID!", delete_after=10)
-                                    return
-
-                except Exception as e:
-                    if attempt < max_retries - 1:
-                        continue
-                    else:
-                        await message.add_reaction('❌')
-                        await message.reply("An error occurred during the process!", delete_after=10)
-                        return
-
-        except Exception as e:
-            await message.add_reaction('❌')
-            await message.reply("An error occurred during the process!", delete_after=10)
+        await message.reply("請以 FID | 州別 | 遊戲暱稱 重新登記；不會自動改動既有成員。", delete_after=20, mention_author=False)
 
     @tasks.loop(seconds=300)
     async def check_channels_loop(self):
-        try:
-            with sqlite3.connect('db/id_channel.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("SELECT channel_id, alliance_id FROM id_channels")
-                channels = cursor.fetchall()
-
-            current_time = datetime.utcnow()
-            five_minutes_ago = current_time.timestamp() - 300
-
-            for channel_id, alliance_id in channels:
-                channel = self.bot.get_channel(channel_id)
-                if not channel:
-                    continue
-
-                messages_to_check = []
-                async for message in channel.history(limit=50):
-                    if message.created_at.timestamp() < five_minutes_ago:
-                        has_bot_reaction = False
-                        for reaction in message.reactions:
-                            async for user in reaction.users():
-                                if user == self.bot.user:
-                                    has_bot_reaction = True
-                                    break
-                            if has_bot_reaction:
-                                break
-                        
-                        if not has_bot_reaction:
-                            messages_to_check.append(message)
-                    else:
-                        break
-
-                for message in messages_to_check:
-                    if message.author.bot:
-                        continue
-
-                    content = message.content.strip()
-                    if not content:
-                        continue
-
-                    if not content.isdigit():
-                        await message.add_reaction('❌')
-                        continue
-
-                    fid = int(content)
-                    await self.process_fid(message, fid, alliance_id)
-
-        except Exception as e:
-            pass
+        return
 
     async def show_id_channel_menu(self, interaction: discord.Interaction):
         try:
@@ -697,7 +445,7 @@ class IDChannelView(discord.ui.View):
                                     title="✅ ID Channel Created",
                                     description=f"**Channel:** {selected_channel.mention}\n"
                                               f"**Alliance:** {dict(alliances)[alliance_id]}\n\n"
-                                              f"This channel will now automatically check and add FIDs to the alliance.",
+                                              f"登記格式：FID | 州別 | 遊戲暱稱。既有 FID 不會被覆蓋。",
                                     color=discord.Color.green()
                                 )
                                 await channel_interaction.response.edit_message(embed=success_embed, view=None)

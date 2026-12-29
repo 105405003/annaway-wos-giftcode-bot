@@ -11,6 +11,7 @@ import discord
 from functools import wraps
 from typing import Optional, Callable
 import logging
+import sqlite3
 import os
 
 logger = logging.getLogger('permissions')
@@ -168,8 +169,8 @@ async def check_permission(
         return False
     
     # --- 1. 取得角色物件 ---
-    admin_role_name = "Annaway_Admin"
-    manager_role_name = "Annaway_Manager"
+    admin_role_name = ADMIN_ROLE_NAME
+    manager_role_name = MANAGER_ROLE_NAME
     
     admin_role = discord.utils.get(guild.roles, name=admin_role_name)
     manager_role = discord.utils.get(guild.roles, name=manager_role_name)
@@ -339,4 +340,5 @@ def requires_annaway_role_button(admin_only: bool = False):
             return await func(self, interaction, *args, **kwargs)
         return wrapper
     return decorator
+
 

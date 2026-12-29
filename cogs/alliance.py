@@ -26,7 +26,7 @@ class AllianceModal(discord.ui.Modal):
         self.add_item(self.name)
         
         self.interval = discord.ui.TextInput(
-            label=_("control_interval_minutes", "LABEL"),
+            label="舊同步間隔（目前暫停）",
             placeholder=_("enter_interval_or_zero", "PLACEHOLDER"),
             default=default_interval,
             required=True
@@ -108,7 +108,7 @@ class Alliance(commands.Cog):
                 self.c_users.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,))
                 member_count = self.c_users.fetchone()[0]
                 
-                interval_text = f"{interval} minutes" if interval > 0 else "No automatic control"
+                interval_text = f"{interval} minutes (legacy sync paused)" if interval > 0 else "No automatic control"
                 alliance_list += f"🛡️ **{alliance_id}: {name}**\n👥 Members: {member_count}\n⏱️ Control Interval: {interval_text}\n\n"
 
             if not alliance_list:
@@ -186,60 +186,13 @@ class Alliance(commands.Cog):
                 )
                 return
 
-            # 根據權限等級構建描述
-            description_parts = [
-                f"{_('please_select_category', 'MENU')}\n",
-                f"**您的權限等級:** {level_name}\n",
-                f"**{_('menu_categories', 'SETTINGS')}**\n",
-                f"{_('separator', 'MENU')}\n"
-            ]
-            
-            # 根據權限添加功能說明
-            if permission_manager.has_permission(member, "alliance_management"):
-                description_parts.append(
-                    f"🏰 **{_('alliance_operations', 'MENU')}**\n"
-                    f"└ {_('manage_alliances_settings', 'MENU')}\n\n"
-                )
-            
-            if permission_manager.has_permission(member, "member_management"):
-                description_parts.append(
-                    f"👥 **{_('alliance_member_operations', 'MENU')}**\n"
-                    f"└ {_('add_remove_view_members', 'MENU')}\n\n"
-                )
-            
-            
-            if permission_manager.has_permission(member, "gift_code_management"):
-                description_parts.append(
-                    f"🎁 **{_('gift_code_operations', 'MENU')}**\n"
-                    f"└ {_('manage_gift_codes_rewards', 'MENU')}\n\n"
-                )
-            
-            description_parts.append(
-                f"📜 **{_('alliance_history', 'MENU')}**\n"
-                f"└ {_('view_alliance_changes_history', 'MENU')}\n\n"
-            )
-            
-            if permission_manager.has_permission(member, "statistics_view"):
-                description_parts.append(
-                    f"🔧 **{_('other_features', 'MENU')}**\n"
-                    f"└ {_('access_other_features', 'MENU')}\n\n"
-                )
-            
-            # 全域管理員才能看到權限管理
-            if permission_manager.has_permission(member, "permission_management"):
-                description_parts.append(
-                    f"⚙️ **權限管理**\n"
-                    f"└ 設定 Manager 的聯盟操作權限\n"
-                )
-            
-            description_parts.append(f"{_('separator', 'MENU')}")
-
             embed = discord.Embed(
-                title=f"⚙️ {_('settings_menu', 'SETTINGS')}",
-                description="".join(description_parts),
-                color=discord.Color.blue()
+                title="Annaway｜" + _("settings_menu", "SETTINGS"),
+                description=f"{_('your_permission_level', 'LABEL').format(level=level_name)}\n"
+                            "快速入口：/members",
+                color=0x416C87
             )
-            
+
             view = discord.ui.View(timeout=None)  # 設置為持久化 View
             button_count = 0  # 用於調試
             
@@ -256,7 +209,7 @@ class Alliance(commands.Cog):
             
             if permission_manager.has_permission(member, "member_management"):
                 buttons_to_add.append({
-                    "label": _("member_operations", "BUTTON"),
+                    "label": "成員中心",
                     "emoji": "👥",
                     "style": discord.ButtonStyle.primary,
                     "custom_id": "member_operations"
@@ -295,9 +248,10 @@ class Alliance(commands.Cog):
                     "custom_id": "permission_management"
                 })
             
-            # 添加按鈕到 view（每行最多 5 個，分配到不同行）
+            # Two buttons per row for easier mobile tapping.
+            buttons_to_add.sort(key=lambda b: {"member_operations":0,"gift_code_operations":1,"alliance_operations":2,"alliance_history":3,"other_features":4,"permission_management":5}.get(b["custom_id"], 9))
             for idx, btn_data in enumerate(buttons_to_add):
-                row = idx // 5  # 每 5 個按鈕換一行
+                row = idx // 2
                 view.add_item(discord.ui.Button(
                     label=btn_data["label"],
                     emoji=btn_data["emoji"],
@@ -444,6 +398,9 @@ class Alliance(commands.Cog):
     async def on_interaction(self, interaction: discord.Interaction):
         if interaction.type == discord.InteractionType.component:
             custom_id = interaction.data.get("custom_id")
+            # New roster components own their responses; do not pre-defer them.
+            if (custom_id or "").startswith("annaway_member:"):
+                return
             
             # 計算 is_global_admin（僅用於按鈕 disabled 狀態）
             user_id = interaction.user.id
@@ -471,6 +428,9 @@ class Alliance(commands.Cog):
                 "main_menu",
             }
             
+            # Ignore components handled by their Discord View (gift/roster/etc.).
+            if custom_id not in admin_only_ids | manager_ids:
+                return
             # 統一權限檢查
             if custom_id in admin_only_ids:
                 if not await check_permission(interaction, admin_only=True):
@@ -536,7 +496,7 @@ class Alliance(commands.Cog):
                         custom_id="view_alliances"
                     ))
                     view.add_item(discord.ui.Button(
-                        label=_("check_alliance", "BUTTON"), 
+                        label="州別檢查", 
                         emoji="🔍",
                         style=discord.ButtonStyle.primary, 
                         custom_id="check_alliance"
@@ -556,261 +516,8 @@ class Alliance(commands.Cog):
                     await self.edit_alliance(interaction)
 
                 elif custom_id == "check_alliance":
-                    self.c.execute("""
-                        SELECT a.alliance_id, a.name, COALESCE(s.interval, 0) as interval
-                        FROM alliance_list a
-                        LEFT JOIN alliancesettings s ON a.alliance_id = s.alliance_id
-                        ORDER BY a.name
-                    """)
-                    alliances = self.c.fetchall()
-
-                    if not alliances:
-                        await interaction.response.send_message("No alliances found to check.", ephemeral=True)
-                        return
-
-                    options = [
-                        discord.SelectOption(
-                            label="Check All Alliances",
-                            value="all",
-                            description="Start control process for all alliances",
-                            emoji="🔄"
-                        )
-                    ]
-                    
-                    options.extend([
-                        discord.SelectOption(
-                            label=f"{name[:40]}",
-                            value=str(alliance_id),
-                            description=f"Control Interval: {interval} minutes"
-                        ) for alliance_id, name, interval in alliances
-                    ])
-
-                    select = discord.ui.Select(
-                        placeholder="Select an alliance to check",
-                        options=options,
-                        custom_id="alliance_check_select"
-                    )
-
-                    async def alliance_check_callback(select_interaction: discord.Interaction):
-                        try:
-                            selected_value = select_interaction.data["values"][0]
-                            control_cog = self.bot.get_cog('Control')
-                            
-                            if not control_cog:
-                                await select_interaction.response.send_message("Control module not found.", ephemeral=True)
-                                return
-                            
-                            # Ensure the centralized queue processor is running
-                            await control_cog.login_handler.start_queue_processor()
-                            
-                            if selected_value == "all":
-                                progress_embed = discord.Embed(
-                                    title="🔄 Alliance Control Queue",
-                                    description=(
-                                        "**Control Queue Information**\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                        f"📊 **Total Alliances:** `{len(alliances)}`\n"
-                                        "🔄 **Status:** `Adding alliances to control queue...`\n"
-                                        "⏰ **Queue Start:** `Now`\n"
-                                        "⚠️ **Note:** `Each alliance will be processed in sequence`\n"
-                                        "⏱️ **Wait Time:** `1 minute between each alliance control`\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                                        "⌛ Please wait while alliances are being processed..."
-                                    ),
-                                    color=discord.Color.blue()
-                                )
-                                await select_interaction.response.send_message(embed=progress_embed)
-                                msg = await select_interaction.original_response()
-                                message_id = msg.id
-
-                                # Queue all alliance operations at once
-                                queued_alliances = []
-                                for index, (alliance_id, name, _) in enumerate(alliances):
-                                    try:
-                                        self.c.execute("""
-                                            SELECT channel_id FROM alliancesettings WHERE alliance_id = ?
-                                        """, (alliance_id,))
-                                        channel_data = self.c.fetchone()
-                                        channel = self.bot.get_channel(channel_data[0]) if channel_data else select_interaction.channel
-                                        
-                                        await control_cog.login_handler.queue_operation({
-                                            'type': 'alliance_control',
-                                            'callback': lambda ch=channel, aid=alliance_id, inter=select_interaction: control_cog.check_agslist(ch, aid, interaction=inter),
-                                            'description': f'Manual control check for alliance {name}',
-                                            'alliance_id': alliance_id,
-                                            'interaction': select_interaction
-                                        })
-                                        queued_alliances.append((alliance_id, name))
-                                    
-                                    except Exception as e:
-                                        print(f"Error queuing alliance {name}: {e}")
-                                        continue
-                                
-                                # Update status to show all alliances have been queued
-                                queue_status_embed = discord.Embed(
-                                    title="🔄 Alliance Control Queue",
-                                    description=(
-                                        "**Control Queue Information**\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                        f"📊 **Total Alliances Queued:** `{len(queued_alliances)}`\n"
-                                        f"⏰ **Queue Start:** <t:{int(datetime.now().timestamp())}:R>\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                                        "⌛ All alliance controls have been queued and will process in order..."
-                                    ),
-                                    color=discord.Color.blue()
-                                )
-                                channel = select_interaction.channel
-                                msg = await channel.fetch_message(message_id)
-                                await msg.edit(embed=queue_status_embed)
-                                
-                                # Monitor queue completion with timeout
-                                start_time = datetime.now()
-                                log_timeout = 300  # 5 minutes timeout
-                                check_interval = 5  # Check every 5 seconds
-                                
-                                while (datetime.now() - start_time).total_seconds() < log_timeout:
-                                    queue_info = control_cog.login_handler.get_queue_info()
-                                    
-                                    # Check if all our operations are done
-                                    if queue_info['queue_size'] == 0 and queue_info['current_operation'] is None:
-                                        # Double-check by waiting a moment
-                                        await asyncio.sleep(2)
-                                        queue_info = control_cog.login_handler.get_queue_info()
-                                        if queue_info['queue_size'] == 0 and queue_info['current_operation'] is None:
-                                            break
-                                    
-                                    # Update status periodically
-                                    if queue_info['current_operation'] and queue_info['current_operation'].get('type') == 'alliance_control':
-                                        current_alliance_id = queue_info['current_operation'].get('alliance_id')
-                                        current_name = next((name for aid, name in queued_alliances if aid == current_alliance_id), "Unknown")
-                                        
-                                        update_embed = discord.Embed(
-                                            title="🔄 Alliance Control Queue",
-                                            description=(
-                                                "**Control Queue Information**\n"
-                                                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                                f"📊 **Total Alliances:** `{len(queued_alliances)}`\n"
-                                                f"🔄 **Currently Processing:** `{current_name}`\n"
-                                                f"📈 **Queue Remaining:** `{queue_info['queue_size']}`\n"
-                                                f"⏰ **Started:** <t:{int(start_time.timestamp())}:R>\n"
-                                                "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                                                "⌛ Processing controls..."
-                                            ),
-                                            color=discord.Color.blue()
-                                        )
-                                        try:
-                                            await msg.edit(embed=update_embed)
-                                        except Exception as e:
-                                            print(f"Error updating queue status: {e}")
-                                            break  # Exit if we can't update the message
-                                    
-                                    await asyncio.sleep(check_interval)
-                                
-                                # Check if we timed out or completed normally
-                                if (datetime.now() - start_time).total_seconds() >= log_timeout:
-                                    print(f"Queue monitoring timed out after {log_timeout} seconds")
-                                    timeout_embed = discord.Embed(
-                                        title="⏰ Queue Monitoring Timeout",
-                                        description=(
-                                            "**Monitoring Status**\n"
-                                            "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                            f"📊 **Alliances Queued:** `{len(queued_alliances)}`\n"
-                                            f"⏰ **Monitoring Duration:** `{int((datetime.now() - start_time).total_seconds())} seconds`\n"
-                                            f"⚠️ **Status:** `Monitoring stopped due to timeout`\n"
-                                            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                                            "📝 Note: Controls may still be processing in background"
-                                        ),
-                                        color=discord.Color.orange()
-                                    )
-                                    try:
-                                        await msg.edit(embed=timeout_embed)
-                                    except Exception as e:
-                                        print(f"Error sending timeout message: {e}")
-                                    return  # Exit early due to timeout
-                                
-                                # All operations complete
-                                queue_complete_embed = discord.Embed(
-                                    title="✅ Alliance Control Queue Complete",
-                                    description=(
-                                        "**Queue Status Information**\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                        f"📊 **Total Alliances Processed:** `{len(queued_alliances)}`\n"
-                                        "🔄 **Status:** `All controls completed`\n"
-                                        f"⏰ **Completion Time:** <t:{int(datetime.now().timestamp())}:R>\n"
-                                        f"⏱️ **Total Duration:** `{int((datetime.now() - start_time).total_seconds())} seconds`\n"
-                                        "📝 **Note:** `Control results have been shared in respective channels`\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━"
-                                    ),
-                                    color=discord.Color.green()
-                                )
-                                await msg.edit(embed=queue_complete_embed)
-                                
-                            else:
-                                alliance_id = int(selected_value)
-                                self.c.execute("""
-                                    SELECT a.name, s.channel_id 
-                                    FROM alliance_list a
-                                    LEFT JOIN alliancesettings s ON a.alliance_id = s.alliance_id
-                                    WHERE a.alliance_id = ?
-                                """, (alliance_id,))
-                                alliance_data = self.c.fetchone()
-
-                                if not alliance_data:
-                                    await select_interaction.response.send_message("Alliance not found.", ephemeral=True)
-                                    return
-
-                                alliance_name, channel_id = alliance_data
-                                channel = self.bot.get_channel(channel_id) if channel_id else select_interaction.channel
-                                
-                                status_embed = discord.Embed(
-                                    title="🔍 Alliance Control",
-                                    description=(
-                                        "**Control Information**\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                        f"📊 **Alliance:** `{alliance_name}`\n"
-                                        f"🔄 **Status:** `Queued`\n"
-                                        f"⏰ **Queue Time:** `Now`\n"
-                                        f"📢 **Results Channel:** `{channel.name if channel else 'Designated channel'}`\n"
-                                        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                                        "⏳ Alliance control will begin shortly..."
-                                    ),
-                                    color=discord.Color.blue()
-                                )
-                                await select_interaction.response.send_message(embed=status_embed)
-                                
-                                await control_cog.login_handler.queue_operation({
-                                    'type': 'alliance_control',
-                                    'callback': lambda ch=channel, aid=alliance_id: control_cog.check_agslist(ch, aid),
-                                    'description': f'Manual control check for alliance {alliance_name}',
-                                    'alliance_id': alliance_id
-                                })
-
-                        except Exception as e:
-                            print(f"Alliance check error: {e}")
-                            await select_interaction.response.send_message(
-                                "An error occurred during the control process.", 
-                                ephemeral=True
-                            )
-
-                    select.callback = alliance_check_callback
-                    view = discord.ui.View()
-                    view.add_item(select)
-
-                    embed = discord.Embed(
-                        title="🔍 Alliance Control",
-                        description=(
-                            "Please select an alliance to check:\n\n"
-                            "**Information**\n"
-                            "━━━━━━━━━━━━━━━━━━━━━━\n"
-                            "• Select 'Check All Alliances' to process all alliances\n"
-                            "• Control process may take a few minutes\n"
-                            "• Results will be shared in the designated channel\n"
-                            "• Other controls will be queued during the process\n"
-                            "━━━━━━━━━━━━━━━━━━━━━━"
-                        ),
-                        color=discord.Color.blue()
-                    )
-                    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+                    from .member_hub import open_member_hub
+                    await open_member_hub(interaction)
 
                 elif custom_id == "member_operations":
                     await self.bot.get_cog("AllianceMemberOperations").handle_member_operations(interaction)
@@ -1458,82 +1165,7 @@ class Alliance(commands.Cog):
                 await interaction.followup.send(embed=error_embed, ephemeral=True)
 
     async def show_main_menu(self, interaction: discord.Interaction):
-        """顯示主選單 - 基於原始備份的正確實現"""
-        try:
-            embed = discord.Embed(
-                title="⚙️ 設定選單",
-                description=(
-                    "請選擇一個類別：\n\n"
-                    "**選單類別**\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "🏰 **聯盟操作**\n"
-                    "└ 管理聯盟和設定\n\n"
-                    "👥 **成員操作**\n"
-                    "└ 新增、移除和查看成員\n\n"
-                    "🤖 **機器人操作**\n"
-                    "└ 設定機器人選項\n\n"
-                    "🎁 **禮品碼操作**\n"
-                    "└ 管理禮品碼和獎勵\n\n"
-                    "📜 **聯盟歷史**\n"
-                    "└ 查看聯盟變更和歷史\n\n"
-                    "🔧 **其他功能**\n"
-                    "└ 訪問其他特色功能\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━"
-                ),
-                color=discord.Color.blue()
-            )
-            
-            view = discord.ui.View()
-            view.add_item(discord.ui.Button(
-                label="聯盟操作",
-                emoji="🏰",
-                style=discord.ButtonStyle.primary,
-                custom_id="alliance_operations",
-                row=0
-            ))
-            view.add_item(discord.ui.Button(
-                label="成員操作",
-                emoji="👥",
-                style=discord.ButtonStyle.primary,
-                custom_id="member_operations",
-                row=0
-            ))
-            view.add_item(discord.ui.Button(
-                label="機器人操作",
-                emoji="🤖",
-                style=discord.ButtonStyle.primary,
-                custom_id="bot_operations",
-                row=1
-            ))
-            view.add_item(discord.ui.Button(
-                label="禮品碼操作",
-                emoji="🎁",
-                style=discord.ButtonStyle.primary,
-                custom_id="gift_code_operations",
-                row=1
-            ))
-            view.add_item(discord.ui.Button(
-                label="聯盟歷史",
-                emoji="📜",
-                style=discord.ButtonStyle.primary,
-                custom_id="alliance_history",
-                row=2
-            ))
-            view.add_item(discord.ui.Button(
-                label="其他功能",
-                emoji="🔧",
-                style=discord.ButtonStyle.primary,
-                custom_id="other_features",
-                row=2
-            ))
-
-            try:
-                await interaction.response.edit_message(embed=embed, view=view)
-            except discord.InteractionResponded:
-                pass
-                
-        except Exception as _:
-            pass
+        await self._show_settings_menu(interaction, from_button=True)
 
     async def set_global_gift_channel(self, interaction: discord.Interaction):
         """設定全域禮品碼頻道 - 所有聯盟共用同一個頻道"""
@@ -1794,3 +1426,4 @@ class PaginatedChannelView(discord.ui.View):
         super().__init__(timeout=300)
         # 簡單實現以保持兼容性
         pass
+
