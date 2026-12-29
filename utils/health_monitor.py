@@ -334,7 +334,7 @@ def recommendations(config, observation, runtime, channels, state=None):
     if runtime["message_content"] is False:
         suggestions.append("程式未啟用 Message Content Intent；頻道自動收碼可能無法讀取訊息，需檢查 Discord/GCP 設定。")
     if channels["intake"]["status"] in {"unset","uncached","outside","no_view","unsupported"} and channels["global_intake"]["status"] not in {"ok","no_history","no_reply","unknown"}:
-        suggestions.append("此伺服器沒有可確認的收碼頻道；可在頻道設定修正。共用碼也可能來自其他已設定來源。")
+        suggestions.append("本聯盟沒有可確認的本地收碼頻道；僅使用共用碼庫時可接受，但需確保其他有效收碼來源。若需自行收碼，請檢查頻道設定。")
     if channels["progress"] is None:
         suggestions.append("沒有可確認的結果回報頻道；這不代表兌換未執行，可設定進度頻道。")
     if runtime["waiting"] and not runtime["worker"]:

@@ -1,4 +1,5 @@
 """Mobile-first gift management center with scoped current-roster statistics."""
+import asyncio
 import logging
 import re
 import secrets
@@ -73,12 +74,13 @@ class GiftSession:
             raise RosterError("請先選擇聯盟。")
         return STORE.overview(self.guild,self.aid,self.code,allowed)
 
-    async def queue_counts(self):
-        async with self.cog.validation_queue_lock:
-            def applies(item):
-                return bool(item and str(item.get("alliance_id"))==str(self.aid) and
-                            (self.code is None or item.get("giftcode")==self.code))
-            return sum(applies(item) for item in self.cog.validation_queue), int(applies(getattr(self.cog,"active_queue_item",None)))
+    async def queue_counts(self,allowed):
+        from utils.ops_dashboard import OpsDashboardStore
+        scoped=await asyncio.to_thread(OpsDashboardStore(STORE).queue_snapshot,self.guild,
+                                       {self.aid} if allowed is None else {self.aid}&set(allowed),self.code)
+        if not scoped["available"]:
+            return None,None
+        return scoped["counts"].get("queued",0),scoped["counts"].get("running",0)
 
     async def show(self,interaction,status=None):
         allowed=self.scope(interaction)
@@ -105,10 +107,13 @@ class GiftSession:
                 self.code=next((r["code"] for r in codes if r["validation"]=="validated"),codes[0]["code"] if codes and self.code_filter=="all" else None)
             result=STORE.overview(self.guild,self.aid,self.code,allowed)
             embed.title=f"{clean(result['alliance']['name'])}｜禮品碼中心"
-            queued,running=await self.queue_counts()
-            embed.description=f"成員 {result['total']} 人 · 待補州別 {result['missing']} 人\n自動兌換：{'已啟用' if result['auto'] else '已停用'} · 此範圍佇列：{queued} 等待／{running} 處理中"
+            queued,running=await self.queue_counts(allowed)
+            if self.scope(interaction)!=allowed:
+                raise RosterError("管理範圍已變更，請重新開啟 /gifts。")
+            queue_text=f"{queued} 等待／{running} 處理中" if queued is not None else "資料不可用"
+            embed.description=f"成員 {result['total']} 人 · 待補州別 {result['missing']} 人\n自動兌換：{'已啟用' if result['auto'] else '已停用'} · 持久化佇列：{queue_text}"
             view.button("新增共用碼","add",0,style=discord.ButtonStyle.success)
-            view.button("切換聯盟","switch",0,disabled=len(alliances)<2)
+            view.button("聯盟總覽","server",0)
             view.button("兌換設定","settings",0)
             shown=[r for r in codes if self.code_filter=="all" or r["validation"]==self.code_filter]
             page,self.cpage,pages=page_slice(shown,self.cpage,20)
@@ -205,7 +210,7 @@ class GiftSession:
         if not fids:
             raise RosterError("目前沒有符合條件的成員或禮品碼未驗證。")
         title="首次兌換" if store_mode=="new" else "暫時失敗重試"
-        embed=discord.Embed(title=f"確認{title}",description=f"禮品碼：{clean(self.code)}\n符合條件：{len(fids)} 人\n僅處理目前聯盟的合格成員，執行時再次檢查州別、成功紀錄與權限。",color=COLOR)
+        embed=discord.Embed(title=f"確認{title}",description=f"禮品碼：{clean(self.code)}\n符合條件：{len(fids)} 人\n僅處理目前聯盟的合格成員（不限州別），執行時再次檢查州別、成功紀錄與權限。",color=COLOR)
         view=ConfirmGiftView(self,store_mode,self.aid,self.code,fids)
         view.button("確認加入佇列","confirm",0,style=discord.ButtonStyle.success)
         view.button("取消","home",0)
@@ -254,8 +259,10 @@ class GiftView(discord.ui.View):
                 aid=int(value)
                 STORE.roster.members(s.guild,aid,allowed)
                 s.aid,s.code,s.cpage=aid,None,0
-            elif action=="switch":
-                s.aid,s.code=None,None
+            elif action in {"switch","server"}:
+                from .ops_hub import open_ops_hub
+                await open_ops_hub(s.cog,interaction,s.code)
+                return
             elif action=="aprev":
                 s.apage-=1
             elif action=="anext":
@@ -422,7 +429,5 @@ class AddCodeModal(discord.ui.Modal):
 
 
 async def open_gift_hub(cog,interaction):
-    try:
-        await GiftSession(cog,interaction).show(interaction)
-    except (RosterError,sqlite3.Error) as exc:
-        await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫暫時無法讀取，請稍後重試。")
+    from .ops_hub import open_ops_hub
+    await open_ops_hub(cog,interaction)

@@ -212,6 +212,7 @@ class HealthSession:
                 view.button(label,"tab_"+key,1,style=discord.ButtonStyle.primary if self.tab==key else discord.ButtonStyle.secondary)
             view.button("成員中心","members",3)
             view.button("禮品碼中心","gifts",3)
+            view.button("聯盟總覽","ops",3)
             view.button("診斷摘要","report",4)
             embed.set_footer(text="僅觀測現有資料；未執行即時遊戲 API 探測。")
         if status:
@@ -311,6 +312,10 @@ class HealthView(discord.ui.View):
                 s.state=None
             elif action=="report":
                 await s.report(interaction)
+                return
+            elif action=="ops":
+                from .ops_hub import open_ops_hub
+                await open_ops_hub(s.cog,interaction,s.code)
                 return
             elif action in {"members","gifts"}:
                 STORE.roster.members(s.guild,s.aid,allowed)

@@ -10,6 +10,13 @@ A customized fork of the Whiteout Survival Discord Bot for Annaway Studio, featu
 - **Member Management**: Track and manage alliance members
 - **Self-Contained**: No auto-update system, runs entirely from local code
 
+## Phase 9 development
+
+- `/gifts`: multi-alliance operations overview with code, alliance and state filters.
+- Durable task center: read-only, scoped active jobs and recent attention records.
+- Guided alliance setup supports an explicit shared-library-only intake mode.
+- See [Phase 9 operations center](PHASE9_OPERATIONS_CENTER.md) for behavior, limitations and acceptance checks.
+
 ## 🚀 Quick Start
 
 ### Prerequisites
@@ -311,4 +318,5 @@ Original project: https://github.com/105405003/annaway-wos-giftcode-bot
 ---
 
 **Note:** This is a private fork maintained for Annaway Studio. It has been significantly modified from the original project to support multiple guilds and simplified permissions.
+
 

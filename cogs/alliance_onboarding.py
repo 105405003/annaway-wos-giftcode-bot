@@ -27,10 +27,12 @@ class AllianceSetupView(discord.ui.View):
         self.token=secrets.token_hex(4)
         self.expected=None
         self.intake=self.progress=None
+        self.shared_only=False
         allowed=self.authorize(interaction)
         if aid is not None:
             self.expected=STORE.load(self.guild,aid,allowed)
-            self.name,self.intake,self.progress,_=self.expected
+            self.name,self.intake,self.progress,enabled=self.expected
+            self.shared_only=bool(enabled and self.intake is None)
         else:
             self.name,self.kid=STORE.identity(name,kid)
 
@@ -51,7 +53,7 @@ class AllianceSetupView(discord.ui.View):
 
     def line(self,interaction,cid,purpose):
         if cid is None:
-            return "尚未選擇"
+            return "僅用共用碼庫（不綁本地收碼）" if purpose=="intake" and self.shared_only else "尚未選擇"
         try:
             return "#"+clean(self.validate_channel(interaction,cid,purpose).name,60)
         except RosterError:
@@ -93,16 +95,17 @@ class AllianceSetupView(discord.ui.View):
                          "選擇頻道並確認自動兌換；按下儲存前不會修改既有設定。"),color=COLOR)
         if new:
             embed.add_field(name="參考州別",value=f"#{self.kid}" if self.kid else "未指定",inline=False)
-        embed.add_field(name="收碼頻道",value=self.line(interaction,self.intake,"intake")+"\n接收禮品碼，可與其他聯盟共用。",inline=False)
+        embed.add_field(name="收碼方式",value=self.line(interaction,self.intake,"intake")+"\n可指定頻道（與其他聯盟共用），或僅接收共用碼庫；後者需有其他有效收碼來源。",inline=False)
         embed.add_field(name="進度頻道",value=self.line(interaction,self.progress,"progress")+"\n顯示兌換進度與結果。可與收碼頻道或其他聯盟共用。",inline=False)
         before="尚未建立" if new else ("已啟用" if self.expected[3] else "已停用")
         embed.add_field(name="自動兌換",value=f"目前：{before}\n啟用後會依現有佇列與排程處理；停用不會取消已送出請求。",inline=False)
         self.selector("選擇收碼頻道","intake",0)
         self.selector("選擇進度頻道","progress",1)
         self.button("兩者使用目前頻道","current",2,disabled=not isinstance(interaction.channel,discord.TextChannel))
-        self.button("清除收碼","clear_intake",2,disabled=self.intake is None)
+        self.button("僅用共用碼庫","shared",2,style=discord.ButtonStyle.primary if self.shared_only else discord.ButtonStyle.secondary)
+        self.button("清除收碼","clear_intake",2,disabled=self.intake is None and not self.shared_only)
         self.button("清除進度","clear_progress",2,disabled=self.progress is None)
-        self.button("儲存並啟用","enable",3,discord.ButtonStyle.success,disabled=self.intake is None or self.progress is None)
+        self.button("儲存並啟用","enable",3,discord.ButtonStyle.success,disabled=(self.intake is None and not self.shared_only) or self.progress is None)
         self.button("儲存但停用","disable",3)
         self.button("取消","cancel",4)
         embed.set_footer(text="未確認不會送出兌換請求；稍後可從禮品碼中心重新設定。")
@@ -135,13 +138,21 @@ class AllianceSetupView(discord.ui.View):
             if action in {"intake","progress"}:
                 self.validate_channel(interaction,value,action)
                 setattr(self,action,int(value))
+                if action=="intake":
+                    self.shared_only=False
             elif action=="current":
                 cid=interaction.channel.id
                 self.validate_channel(interaction,cid,"intake")
                 self.validate_channel(interaction,cid,"progress")
                 self.intake=self.progress=cid
+                self.shared_only=False
+            elif action=="shared":
+                self.intake=None
+                self.shared_only=True
             elif action in {"clear_intake","clear_progress"}:
                 setattr(self,action.removeprefix("clear_"),None)
+                if action=="clear_intake":
+                    self.shared_only=False
             elif action in {"enable","disable"}:
                 for purpose in ("intake","progress"):
                     cid=getattr(self,purpose)
@@ -149,9 +160,9 @@ class AllianceSetupView(discord.ui.View):
                         self.validate_channel(interaction,cid,purpose)
                 enabled=action=="enable"
                 if self.aid is None:
-                    self.aid=STORE.create(self.guild,self.name,self.kid,self.intake,self.progress,enabled,allowed)
+                    self.aid=STORE.create(self.guild,self.name,self.kid,self.intake,self.progress,enabled,allowed,shared_only=self.shared_only)
                 else:
-                    STORE.save(self.guild,self.aid,self.expected,self.intake,self.progress,enabled,allowed)
+                    STORE.save(self.guild,self.aid,self.expected,self.intake,self.progress,enabled,allowed,shared_only=self.shared_only)
                 self.finished=True
                 self.clear_items()
                 self.button("前往成員中心","members",0)

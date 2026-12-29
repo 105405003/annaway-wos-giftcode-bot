@@ -55,11 +55,13 @@ class AllianceSetupStore:
             raise RosterError("無法存取此聯盟。")
 
     @staticmethod
-    def choices(intake, progress, enabled):
+    def choices(intake, progress, enabled, *, shared_only=False):
         intake = positive(intake,"收碼頻道") if intake is not None else None
         progress = positive(progress,"進度頻道") if progress is not None else None
-        if enabled and (intake is None or progress is None):
-            raise RosterError("請先選好收碼及進度頻道，或儲存為停用。")
+        if shared_only and intake is not None:
+            raise RosterError("共用碼庫模式不能同時選擇本地收碼頻道。")
+        if enabled and (progress is None or (intake is None and not shared_only)):
+            raise RosterError("請選擇收碼頻道或僅用共用碼庫，並選擇進度頻道；也可儲存為停用。")
         return intake,progress
 
     @staticmethod
@@ -73,11 +75,11 @@ class AllianceSetupStore:
         if not conn.execute("UPDATE setup_gifts.giftcodecontrol SET status=? WHERE alliance_id=?",(int(bool(enabled)),aid)).rowcount:
             conn.execute("INSERT INTO setup_gifts.giftcodecontrol(alliance_id,status) VALUES(?,?)",(aid,int(bool(enabled))))
 
-    def create(self,guild,name,kid,intake,progress,enabled,allowed=None):
+    def create(self,guild,name,kid,intake,progress,enabled,allowed=None,*,shared_only=False):
         if guild is None or allowed is not None:
             raise RosterError("只有管理員可以建立聯盟。")
         name,kid=self.identity(name,kid)
-        intake,progress=self.choices(intake,progress,enabled)
+        intake,progress=self.choices(intake,progress,enabled,shared_only=shared_only)
         with self.connect(True) as conn:
             if conn.execute("SELECT 1 FROM alliance_list WHERE name=? COLLATE NOCASE",(name,)).fetchone():
                 raise RosterError("聯盟名稱已存在，請使用不同名稱。")
@@ -85,9 +87,9 @@ class AllianceSetupStore:
             self.write(conn,aid,intake,progress,enabled)
             return aid
 
-    def save(self,guild,aid,expected,intake,progress,enabled,allowed=None):
+    def save(self,guild,aid,expected,intake,progress,enabled,allowed=None,*,shared_only=False):
         self.scope(guild,aid,allowed)
-        intake,progress=self.choices(intake,progress,enabled)
+        intake,progress=self.choices(intake,progress,enabled,shared_only=shared_only)
         with self.connect(True) as conn:
             if self.snapshot(conn,guild,aid)!=expected:
                 raise RosterError("設定已由其他操作更新，請重新開啟設定精靈。")

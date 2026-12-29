@@ -48,6 +48,14 @@ class SetupStoreTests(SetupFixture,unittest.TestCase):
                 self.setup.create(101,"ARC",4534,a,b,True)
         self.assertEqual(self.query("alliance","SELECT name FROM alliance_list WHERE name='ARC'"),[])
 
+    def test_explicit_shared_library_only_requires_progress(self):
+        aid=self.setup.create(101,"ARC",4534,None,11,True,shared_only=True)
+        self.assertEqual(self.setup.load(101,aid),("ARC",None,11,True))
+        self.assertEqual(self.setup.load(101,1),("KOR",10,11,True))
+        for intake,progress in ((10,11),(None,None)):
+            with self.assertRaises(RosterError):
+                self.setup.create(101,"ERR",4534,intake,progress,True,shared_only=True)
+
     def test_shared_intake_preserves_existing_bindings(self):
         aid=self.setup.create(101,"ARC",4534,10,11,True)
         self.assertEqual(self.setup.load(101,aid),("ARC",10,11,True))
@@ -133,6 +141,18 @@ class SetupUITests(SetupFixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.setup.load(101,v.aid),("ARC",11,11,True))
         await v.action(self.inter(),"enable")
         self.assertEqual(len(self.query("alliance","SELECT name FROM alliance_list WHERE name='ARC'")),1)
+
+    async def test_shared_library_choice_is_explicit(self):
+        i=self.inter()
+        await self.ui.open_alliance_setup(i,name="ARC",kid=4534)
+        v=i.last["view"]
+        await v.action(self.inter(),"progress",11)
+        self.assertTrue(next(x for x in v.children if getattr(x,"label",None)=="儲存並啟用").disabled)
+        await v.action(self.inter(),"shared")
+        self.assertTrue(v.shared_only)
+        self.assertFalse(next(x for x in v.children if getattr(x,"label",None)=="儲存並啟用").disabled)
+        await v.action(self.inter(),"enable")
+        self.assertEqual(self.setup.load(101,v.aid),("ARC",None,11,True))
 
     async def test_existing_revalidation_and_cancel(self):
         v=self.ui.AllianceSetupView(self.inter(),aid=1)
