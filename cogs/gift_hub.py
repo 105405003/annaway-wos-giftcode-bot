@@ -191,8 +191,9 @@ class GiftSession:
         view=GiftView(self)
         embed=discord.Embed(title=f"{clean(result['alliance']['name'])}｜兌換設定",description=f"自動兌換：{'已啟用' if result['auto'] else '已停用'}\n待補州別：{result['missing']} 人\n停用自動兌換不會取消已送出的請求。",color=COLOR)
         is_admin=full_admin(interaction)
-        view.button("停用自動兌換" if result["auto"] else "啟用自動兌換","disable" if result["auto"] else "enable",0,
-                    disabled=not is_admin,style=discord.ButtonStyle.danger if result["auto"] else discord.ButtonStyle.success)
+        view.button("聯盟設定精靈","setup",0,style=discord.ButtonStyle.primary,disabled=not is_admin)
+        if result["auto"]:
+            view.button("停用自動兌換","disable",0,disabled=not is_admin,style=discord.ButtonStyle.danger)
         view.button("頻道與健康診斷","health",1)
         view.button("進階舊設定","advanced",1,disabled=not is_admin)
         view.button("返回中心","home",1)
@@ -304,14 +305,22 @@ class GiftView(discord.ui.View):
                     s.dpage+=1
                 await s.details(interaction)
                 return
-            elif action in {"settings","enable","disable","advanced"}:
+            elif action in {"setup","enable"}:
+                if not full_admin(interaction):
+                    raise RosterError("只有管理員可修改兌換設定。")
+                from .alliance_onboarding import open_alliance_setup
+                if s.aid is None:
+                    raise RosterError("請先選擇聯盟。")
+                await open_alliance_setup(interaction,aid=s.aid)
+                return
+            elif action in {"settings","disable","advanced"}:
                 if action!="settings" and not full_admin(interaction):
                     raise RosterError("只有管理員可修改兌換設定。")
                 if action=="advanced":
                     await s.cog.show_settings_menu(interaction)
                     return
-                if action in {"enable","disable"}:
-                    STORE.set_auto(s.guild,s.aid,action=="enable",allowed)
+                if action=="disable":
+                    STORE.set_auto(s.guild,s.aid,False,allowed)
                 await s.settings(interaction)
                 return
             await s.show(interaction)

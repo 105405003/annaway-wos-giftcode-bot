@@ -203,6 +203,7 @@ class HealthSession:
                 self.add_channel_fields(embed,config,channels,interaction)
                 view.button("設定收碼頻道","intake_config",2,disabled=not full_admin(interaction))
                 view.button("設定進度頻道","progress_config",2,disabled=not full_admin(interaction))
+                view.button("聯盟設定精靈","setup",2,disabled=not full_admin(interaction))
                 embed.add_field(name="收碼方式",value="聯盟收碼頻道可貼單行代碼或 Code: 代碼；共用頻道使用 Code: 代碼。共用來源設定不在此頁修改。",inline=False)
             view.button("切換聯盟","switch",0,disabled=len(alliances)<2)
             view.button("篩選州別","state",0)
@@ -323,6 +324,12 @@ class HealthView(discord.ui.View):
                     other=GiftSession(s.cog,interaction)
                     other.aid,other.code=s.aid,s.code
                     await other.show(interaction)
+                return
+            elif action=="setup":
+                if not full_admin(interaction) or s.aid is None:
+                    raise RosterError("請由管理員選擇聯盟後設定。")
+                from .alliance_onboarding import open_alliance_setup
+                await open_alliance_setup(interaction,aid=s.aid)
                 return
             elif action in {"intake_config","progress_config"}:
                 if not full_admin(interaction):

@@ -15,7 +15,7 @@ from utils.permissions import (
 )
 
 class AllianceModal(discord.ui.Modal):
-    def __init__(self, title: str, default_name: str = "", default_interval: str = "0", default_kid: str = ""):
+    def __init__(self, title: str, default_name: str = "", default_interval: str = "0", default_kid: str = "", creation: bool = False):
         super().__init__(title=title, timeout=120)
         
         self.name = discord.ui.TextInput(
@@ -32,7 +32,8 @@ class AllianceModal(discord.ui.Modal):
             default=default_interval,
             required=True
         )
-        self.add_item(self.interval)
+        if not creation:
+            self.add_item(self.interval)
         self.kid = discord.ui.TextInput(
             label="聯盟參考州別（選填）", placeholder="例如 4534；不會自動覆蓋成員州別",
             default=default_kid or None, required=False, max_length=19
@@ -416,7 +417,7 @@ class Alliance(commands.Cog):
         if interaction.type == discord.InteractionType.component:
             custom_id = interaction.data.get("custom_id")
             # New roster components own their responses; do not pre-defer them.
-            if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:")):
+            if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:","annaway_setup:")):
                 return
             
             # 計算 is_global_admin（僅用於按鈕 disabled 狀態）
@@ -671,78 +672,17 @@ class Alliance(commands.Cog):
             await interaction.response.send_message(_("command_server_only", "ERRORS"), ephemeral=True)
             return
 
-        modal = AllianceModal(title=_("add_alliance", "BUTTON"))
+        modal = AllianceModal(title="建立聯盟｜基本資料", creation=True)
         await interaction.response.send_modal(modal)
-        
-        # Dismiss/timeout is cancellation, not an indefinite background task.
         if await modal.wait() or not hasattr(modal, "interaction"):
             return
         modal_interaction = modal.interaction
-
         try:
-            alliance_name = modal.name.value.strip()
-            interval = int(modal.interval.value.strip())
-            kid = modal.get_kid()
-
-            # 檢查聯盟名稱是否已存在（同 guild 內）
-            guild_id = interaction.guild.id if interaction.guild else -1
-            self.c.execute("SELECT alliance_id FROM alliance_list WHERE name = ? AND discord_server_id = ?", (alliance_name, guild_id))
-            existing_alliance = self.c.fetchone()
-            
-            if existing_alliance:
-                error_embed = discord.Embed(
-                        title=_("error", "TITLE"),
-                        description=_("alliance_name_exists", "ERRORS"),
-                    color=discord.Color.red()
-                )
-                await modal_interaction.response.send_message(embed=error_embed, ephemeral=True)
-                return
-
-            # 直接創建聯盟，不再選擇頻道
-            self.c.execute("""INSERT INTO alliance_list (name, discord_server_id, kid)
-                VALUES (?, ?, ?)
-            """, (alliance_name, interaction.guild.id, kid))
-            alliance_id = self.c.lastrowid
-            self.conn.commit()
-
-            # 創建聯盟設定，使用全域禮品碼頻道
-            self.c_settings.execute("SELECT global_gift_code_channel FROM botsettings WHERE id = 1")
-            global_gift_channel = self.c_settings.fetchone()
-            channel_id = global_gift_channel[0] if global_gift_channel and global_gift_channel[0] else None
-
-            self.c.execute("""INSERT INTO alliancesettings (alliance_id, channel_id, interval)
-                    VALUES (?, ?, ?)
-            """, (alliance_id, channel_id, interval))
-            self.conn.commit()
-
-            # 啟用禮品碼控制
-            self.c_giftcode.execute("""INSERT INTO giftcodecontrol (alliance_id, status)
-                VALUES (?, 1)
-            """, (alliance_id,))
-            self.conn_giftcode.commit()
-
-            success_embed = discord.Embed(
-                        title=_("alliance_created_success", "TITLE"),
-                        description=_("alliance_created_success_desc", "DESCRIPTION").format(
-                            name=alliance_name,
-                            id=alliance_id,
-                            interval=interval
-                        ),
-                        color=discord.Color.green()
-                    )
-            success_embed.set_footer(text=_("alliance_created_complete", "FOOTER"))
-            success_embed.timestamp = discord.utils.utcnow()
-                    
-            await modal_interaction.response.send_message(embed=success_embed, ephemeral=True)
-                    
-        except Exception as e:
-            print(f"Error in add_alliance: {e}")
-            error_embed = discord.Embed(
-                title=_("error", "TITLE"),
-                description=_("error_creating_alliance", "DESCRIPTION"),
-                color=discord.Color.red()
-            )
-            await modal_interaction.response.send_message(embed=error_embed, ephemeral=True)
+            # No DB writes until the administrator explicitly saves the setup.
+            from .alliance_onboarding import open_alliance_setup
+            await open_alliance_setup(modal_interaction, name=modal.name.value, kid=modal.get_kid())
+        except RosterError as exc:
+            await modal_interaction.response.send_message(str(exc), ephemeral=True)
 
     @requires_annaway_role(admin_only=True)
     async def edit_alliance(self, interaction: discord.Interaction):
