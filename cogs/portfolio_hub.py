@@ -52,6 +52,11 @@ def bar(held,total):
 def shorten(value,limit=80):
     return clean(value,limit)[:limit]
 
+def review_code(value):
+    raw=str(value)
+    if len(raw)<=30:return shorten(raw,30)
+    return shorten(raw[:18],18)+"…"+shorten(raw[-10:],10)
+
 class PortfolioSession:
     def __init__(self,cog,i):
         self.cog=cog;self.owner=i.user.id;self.guild=i.guild_id
@@ -122,13 +127,22 @@ class PortfolioSession:
                 embed.add_field(name=self.t("依重要性排列","Prioritized by urgency"),value=self.t(
                     f"安全 {sc['critical']}｜核對 {sc['review']}｜一般 {sc['routine']} 組建議\n本頁禮品碼＋現況；不同建議可涉及同一成員，不能相加。",
                     f"Safety {sc['critical']} · Review {sc['review']} · Routine {sc['routine']} action groups\nCurrent code page + local settings. Groups can overlap; do not sum as unique players."),inline=False)
-                for r in selected:
+                issue_options=[]
+                for number,r in enumerate(selected,1):
                     z,e,zh,en,severity=ISSUES[r["kind"]]
                     unit=self.t("組合","pairs") if r["code"] is not None else (self.t("人","members") if r["aid"] is not None else self.t("筆／項","items"))
-                    prefix=(shorten(r["name"],35)+" · " if r["aid"] is not None else "")+(shorten(r["code"],30)+" · " if r["code"] is not None else "")
-                    embed.add_field(name=(prefix+self.t(z,e)+f" · {r['count']} {unit}")[:256],value=self.t(zh,en),inline=False)
+                    alliance=shorten(r["name"],25) if r["aid"] is not None else self.t("系統","System")
+                    reason=self.t(z,e)
+                    detail=f"{reason} · {r['count']} {unit}"
+                    # Match the visible card and the dropdown, even if long names
+                    # collide when truncated. Put code first to distinguish repeats
+                    # in a narrow mobile menu; keep exact target in the opaque token.
+                    subject=f"{review_code(r['code'])} · {alliance}" if r["code"] is not None else f"{alliance} · {reason}"
+                    label=f"{number}. {subject}"
+                    embed.add_field(name=(label+" · "+detail if r["code"] is not None else label+f" · {r['count']} {unit}")[:256],value=self.t(zh,en),inline=False)
+                    issue_options.append((label,r,detail if r["code"] is not None else f"{r['count']} {unit}"))
                 if not selected:embed.add_field(name=self.t("沒有符合本篩選的建議","No actions in this filter"),value=self.t("這不代表即時 API 正常，也不是全碼庫驗收。","This is not a live API test or full-catalogue verification."),inline=False)
-                v.select(self.t("開啟對應檢查頁","Open related review"),[((shorten(r["name"],25)+" · " if r["aid"] is not None else "")+self.t(ISSUES[r["kind"]][0],ISSUES[r["kind"]][1]),r) for r in selected],"issue",1)
+                v.select(self.t("依編號開啟檢查頁","Open review by number"),issue_options,"issue",1)
                 v.select(self.t("篩選建議類型","Filter actions"),[(self.label(z),k) for k,z in ISSUE_FILTERS.items()],"filter",2)
             embed.add_field(name=self.t("全部碼｜目前聯盟工作","All codes · scoped alliance jobs"),value=self.queue(data["queue"]),inline=False)
             embed.set_footer(text=self.t(f"禮品碼 {self.code_page+1}/{data['code_pages']} 頁 · 清單 {self.page+1}/{pages} 頁｜僅本機紀錄；曾驗證 ≠ 仍有效",
@@ -156,9 +170,10 @@ class PortfolioView(discord.ui.View):
     def select(self,placeholder,options,action,row):
         if not options:return
         choices=[]
-        for n,(label,value) in enumerate(options):
+        for n,(label,value,*description) in enumerate(options):
             token=f"{action}:{n}";self.values[token]=value
-            choices.append(discord.SelectOption(label=str(label)[:100],value=token))
+            choices.append(discord.SelectOption(label=str(label)[:100],value=token,
+                description=str(description[0])[:100] if description else None))
         m=discord.ui.Select(placeholder=placeholder,options=choices,row=row,custom_id=PREFIX+action)
         async def callback(i):await self.action(i,action,m.values[0])
         m.callback=callback;self.add_item(m)

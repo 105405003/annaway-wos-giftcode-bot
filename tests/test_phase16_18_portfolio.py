@@ -176,6 +176,65 @@ class PortfolioUI(PortfolioFixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn("303",str(x.last["embed"].fields))
         self.assertTrue(x.last["ephemeral"])
         self.cog.add_to_validation_queue.assert_not_awaited()
+    async def test_review_menu_same_alliance_same_reason_distinguishes_codes(self):
+        with sqlite3.connect("db/giftcode.sqlite") as c:
+            c.execute("INSERT INTO annaway_claims VALUES(?,?,?,?,?,?)",(303,"TEST",1,4531,"OUTCOME_UNKNOWN",self.now))
+        before={p.name:p.read_bytes() for p in Path("db").glob("*.sqlite")}
+        for lang,code in (("zh","NEXT"),("en","TEST")):
+            s=self.ui.PortfolioSession(self.cog,self.i());s.tab="review";s.filter="critical";s.lang=lang
+            i=self.i();await s.show(i)
+            v=i.last["view"];menu=next(x for x in v.children if x.custom_id==self.ui.PREFIX+"issue")
+            self.assertEqual(len(menu.options),2)
+            self.assertEqual(len({o.label for o in menu.options}),2)
+            for n,o in enumerate(menu.options,1):
+                target=v.values[o.value]
+                self.assertEqual(o.label,f"{n}. {target['code']} · KOR")
+                self.assertIn("送出結果不明" if lang=="zh" else "Outcome unknown",o.description)
+                self.assertTrue(any(f["name"].startswith(o.label+" · ") for f in i.last["embed"].fields))
+                self.assertEqual(target["kind"],"unknown")
+            self.assertTrue(i.last["ephemeral"])
+            self.assertFalse(await v.interaction_check(self.i(uid=7)))
+            self.assertFalse(await v.interaction_check(self.i(guild=202)))
+            menu.values=[next(o.value for o in menu.options if v.values[o.value]["code"]==code)]
+            j=self.i();await menu.callback(j)
+            self.assertIn(code,j.last["embed"].title)
+            self.assertIn("禁止自動重送",str(j.last["embed"].fields))
+            self.assertTrue(j.last["ephemeral"])
+            self.assertFalse(await v.interaction_check(self.i()))
+        self.assertEqual(before,{p.name:p.read_bytes() for p in Path("db").glob("*.sqlite")})
+        self.cog.add_to_validation_queue.assert_not_awaited()
+
+    async def test_review_menu_long_codes_system_scope_and_component_limits(self):
+        codes=["A"*60+"FIRST","A"*60+"SECOND"]
+        with sqlite3.connect("db/giftcode.sqlite") as c:
+            for code in codes:
+                c.execute("INSERT INTO gift_codes VALUES(?,?,'validated')",(code,"2026-12-31"))
+                c.execute("INSERT INTO annaway_claims VALUES(?,?,?,?,?,?)",(303,code,1,4531,"OUTCOME_UNKNOWN",self.now))
+            c.execute("DROP TABLE annaway_jobs")
+        with sqlite3.connect("db/alliance.sqlite") as c:
+            c.execute("UPDATE alliance_list SET name=? WHERE alliance_id=1",("長聯盟名"*40,))
+        for lang in ("zh","en"):
+            s=self.ui.PortfolioSession(self.cog,self.i());s.tab="review";s.filter="critical";s.lang=lang
+            i=self.i();await s.show(i)
+            v=i.last["view"];v.validate()
+            menu=next(x for x in v.children if x.custom_id==self.ui.PREFIX+"issue")
+            self.assertLessEqual(len(menu.options),5)
+            self.assertEqual(len({o.label for o in menu.options}),len(menu.options))
+            for n,o in enumerate(menu.options,1):
+                t=v.values[o.value]
+                self.assertTrue(o.label.startswith(f"{n}. "))
+                for value in (o.label,o.description,o.value):
+                    self.assertTrue(0<len(value)<=100)
+                self.assertTrue(any(f["name"].startswith(o.label+" · ") for f in i.last["embed"].fields))
+                if t["code"] in codes:
+                    self.assertIn("…",o.label)
+                    self.assertIn(t["code"][-10:],o.label)
+                if t["kind"]=="queue_unavailable":
+                    self.assertIn("系統" if lang=="zh" else "System",o.label)
+                    self.assertNotIn("None",o.label)
+            self.assertEqual({v.values[o.value]["code"] for o in menu.options if v.values[o.value]["code"] in codes},set(codes))
+        self.cog.add_to_validation_queue.assert_not_awaited()
+
     async def test_deleted_code_stale_selection_cannot_silently_switch(self):
         i=self.i();await self.session.show(i)
         v=i.last["view"];token=next(t for t,value in v.values.items() if t.startswith("code:") and value=="NEXT")
