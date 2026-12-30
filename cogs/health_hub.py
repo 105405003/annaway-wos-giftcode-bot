@@ -4,13 +4,14 @@ import logging
 import secrets
 import sqlite3
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import discord
+from utils.panel_navigation import check_current, check_destination, visit, return_button, resume, check_version, panel_version
 
 from .member_hub import permission_scope, notice, clean, COLOR, HubSession
 from .gift_hub import GiftSession, full_admin, respond, VALIDATION, local_time
 from utils.member_management_v2 import RosterError, positive, page_slice
+from utils.discord_panel import TZ, defer_private
 from utils.gift_dashboard import LABELS
 from utils.gift_redemption_v2 import SUCCESS_STATUSES, RETRYABLE_STATUSES
 from utils.health_monitor import (HealthStore, runtime_snapshot, inspect_channel,
@@ -26,7 +27,6 @@ CHANNEL_LABELS={
     "ok":"可使用（依目前 Discord 權限）"
 }
 TASK_LABELS={"running":"排程運行中","stopped":"已停止","failed":"排程失敗","unavailable":"未知"}
-TZ=ZoneInfo("Asia/Taipei")
 
 
 def duration(seconds):
@@ -65,8 +65,7 @@ def channel_line(info,interaction):
 
 async def defer_read(interaction):
     # Slow SQLite reads should never miss Discord's initial interaction deadline.
-    if not interaction.response.is_done() and hasattr(interaction.response,"defer"):
-        await interaction.response.defer(ephemeral=True)
+    await defer_private(interaction)
 
 
 class HealthSession:
@@ -81,6 +80,7 @@ class HealthSession:
         self.tab="overview"
 
     def scope(self,interaction):
+        check_current(self)
         return permission_scope(interaction,self.owner,self.guild)
 
     async def collect(self,interaction):
@@ -93,6 +93,7 @@ class HealthSession:
             # A selected code may have been removed since opening the gift center.
             if code is None or (self.aid,self.code,self.state)!=(aid,code,state):
                 raise
+            check_destination(self, code, set())
             self.code=code=None
             obs=await asyncio.to_thread(STORE.observation,self.guild,aid,state,None,allowed)
         except sqlite3.Error:
@@ -126,7 +127,11 @@ class HealthSession:
         allowed=self.scope(interaction)
         await defer_read(interaction)
         alliances=await asyncio.to_thread(STORE.roster.alliances_for,self.guild,allowed)
-        if self.aid not in {r["alliance_id"] for r in alliances}:
+        if self.scope(interaction) != allowed:
+            raise RosterError("管理權限已變更，請重新開啟健康中心。")
+        available = {a["alliance_id"] for a in alliances}
+        check_destination(self, self.aid, available)
+        if self.aid not in available:
             self.aid=self.state=self.code=None
         if self.aid is None and len(alliances)==1:
             self.aid=alliances[0]["alliance_id"]
@@ -219,7 +224,8 @@ class HealthSession:
         if status:
             embed.description+="\n\n"+status
         view.button("重新整理","refresh",4)
-        view.button("返回設定","back",4)
+        if not return_button(self,view,4):
+            view.button("返回設定","back",4)
         await respond(interaction,embed,view)
 
     @staticmethod
@@ -277,6 +283,7 @@ class HealthView(discord.ui.View):
 
     async def interaction_check(self,interaction):
         try:
+            check_version(self.session, self)
             self.session.scope(interaction)
             return True
         except (RosterError,sqlite3.Error):
@@ -290,13 +297,17 @@ class HealthView(discord.ui.View):
     async def action(self,interaction,action,value=None):
         s=self.session
         try:
+            check_version(self.session, self)
             allowed=s.scope(interaction)
+            if action=="resume":
+                await resume(s,interaction)
+                return
             if action=="back":
                 await interaction.client.get_cog("Alliance")._show_settings_menu(interaction,from_button=True)
                 return
             if action=="monitor":
-                from .system_monitor_hub import open_monitor_hub
-                await open_monitor_hub(s.cog,interaction)
+                from .system_monitor_hub import MonitorSession
+                await visit(s,MonitorSession(s.cog,interaction),interaction,("聯盟健康","health"))
                 return
             if action=="alliance":
                 aid=int(value)
@@ -319,8 +330,10 @@ class HealthView(discord.ui.View):
                 await s.report(interaction)
                 return
             elif action=="ops":
-                from .ops_hub import open_ops_hub
-                await open_ops_hub(s.cog,interaction,s.code)
+                from .ops_hub import OpsSession
+                other=OpsSession(s.cog,interaction,s.code)
+                other.state=s.state
+                await visit(s,other,interaction,("聯盟健康","health"))
                 return
             elif action in {"members","gifts"}:
                 STORE.roster.members(s.guild,s.aid,allowed)
@@ -329,11 +342,11 @@ class HealthView(discord.ui.View):
                     other.aid=s.aid
                     if s.state:
                         other.query="#"+str(s.state)
-                    await other.show(interaction)
+                    await visit(s,other,interaction,("聯盟健康","health"))
                 else:
                     other=GiftSession(s.cog,interaction)
                     other.aid,other.code=s.aid,s.code
-                    await other.show(interaction)
+                    await visit(s,other,interaction,("聯盟健康","health"),status="已切換為聯盟全部州別。" if s.state else None)
                 return
             elif action=="setup":
                 if not full_admin(interaction) or s.aid is None:
@@ -356,19 +369,27 @@ class HealthStateModal(discord.ui.Modal):
     def __init__(self,session):
         super().__init__(title="州別診斷",custom_id=PREFIX+"state:"+secrets.token_hex(8),timeout=300)
         self.session=session
-        self.state=discord.ui.TextInput(label="州別",placeholder="例如 4534",max_length=20)
+        self.panel_version = panel_version(session)
+        self.selection=(session.aid,session.code)
+        self.state=discord.ui.TextInput(label="州別（留空＝全部）",placeholder="例如 4534",default=str(session.state) if session.state is not None else None,required=False,max_length=20)
         self.add_item(self.state)
 
     async def on_submit(self,interaction):
         try:
+            check_version(self.session, self)
             self.session.scope(interaction)
-            self.session.state=positive(self.state.value.strip().lstrip("#"),"州別")
+            if (self.session.aid,self.session.code)!=self.selection:
+                raise RosterError("聯盟或禮品碼已切換，請重新篩選。")
+            raw=self.state.value.strip().removeprefix("#")
+            self.session.state=positive(raw,"州別") if raw else None
             await self.session.show(interaction)
         except (RosterError,sqlite3.Error) as exc:
             await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫無法讀取，請稍後重試。")
 
 
 class ChannelConfigView(HealthView):
+    bind_target = True
+
     def __init__(self,session,purpose):
         super().__init__(session)
         self.aid=session.aid
@@ -415,20 +436,26 @@ class ChannelConfigView(HealthView):
     async def action(self,interaction,action,value=None):
         s=self.session
         try:
+            check_version(self.session, self)
             allowed=self.authorize(interaction)
             if action=="cancel":
+                self.replaced = True
                 s.tab="channels"
                 await s.show(interaction)
             elif action=="select_channel":
                 self.validate_channel(interaction,value)
-                self.selected=int(value)
-                await self.show(interaction)
+                # Keep the previous control bound to the channel it displayed.
+                fresh = ChannelConfigView(s, self.purpose)
+                fresh.selected = int(value)
+                self.replaced = True
+                await fresh.show(interaction)
             elif action=="save":
                 if self.selected is None:
                     raise RosterError("請先選擇頻道。")
                 # Recheck Discord channel permissions and current roster scope at write.
                 self.validate_channel(interaction,self.selected)
                 STORE.save_channel(s.guild,self.aid,self.selected,self.purpose,allowed)
+                self.replaced = True
                 s.tab="channels"
                 await s.show(interaction,"✅ 已儲存此聯盟的頻道設定。")
         except (RosterError,sqlite3.Error) as exc:

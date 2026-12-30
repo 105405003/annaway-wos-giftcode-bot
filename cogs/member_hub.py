@@ -6,10 +6,12 @@ from contextlib import closing
 from collections import Counter
 
 import discord
+from utils.panel_navigation import check_current, check_destination, visit, return_button, resume, check_version, panel_version
 
 from utils.member_management_v2 import MemberStore, RosterError, filtered_members, page_slice, state_valid
 from utils.permissions import has_annaway_role, has_admin_role
 from utils.player_portal import PlayerStore
+from utils.discord_panel import defer_private, render_private, fit_text, visible_lines
 
 log = logging.getLogger(__name__)
 PREFIX = "annaway_member:"
@@ -28,7 +30,7 @@ def auto_status(aid):
 
 
 def clean(value, limit=80):
-    return discord.utils.escape_mentions(discord.utils.escape_markdown(str(value or "未填").replace("\n", " ")[:limit]))
+    return fit_text(discord.utils.escape_mentions(discord.utils.escape_markdown(str(value or "未填").replace("\n", " "))), limit)
 
 
 def registration_notice(outcome):
@@ -76,12 +78,26 @@ class HubSession:
         self.selected = None
 
     def scope(self, interaction):
+        check_current(self)
         return permission_scope(interaction, self.owner, self.guild)
+
+    async def requests(self, interaction):
+        await RequestView(self).show(interaction)
+
+    async def restore_requests(self, interaction):
+        view = RequestView(self)
+        view.page, view.selected = self.last_request
+        await view.show(interaction)
 
     async def show(self, interaction, status=None):
         allowed = self.scope(interaction)
+        await defer_private(interaction)
+        if self.scope(interaction) != allowed:
+            raise RosterError("管理權限已變更，請重新開啟成員中心。")
         alliances = STORE.alliances_for(self.guild, allowed)
-        if self.aid not in {a["alliance_id"] for a in alliances}:
+        available = {a["alliance_id"] for a in alliances}
+        check_destination(self, self.aid, available)
+        if self.aid not in available:
             self.aid = None
             self.selected = None
         if self.aid is None and len(alliances) == 1:
@@ -107,7 +123,7 @@ class HubSession:
             missing = sum(not state_valid(r["kid"]) for r in rows)
             matched = filtered_members(rows, self.query, self.missing)
             page, self.page, pages = page_slice(matched, self.page, MEMBER_PAGE_SIZE)
-            selected = next((r for r in rows if r["fid"] == self.selected), None)
+            selected = next((r for r in page if r["fid"] == self.selected), None)
             if selected is None:
                 self.selected = None
             embed = discord.Embed(title=f"{clean(alliance['name'])}｜成員中心",
@@ -131,7 +147,7 @@ class HubSession:
                     state = f"#{r['kid']}" if state_valid(r["kid"]) else "待補州別"
                     lines.append(f"{'▸ ' if self.selected == r['fid'] else ''}**{clean(r['nickname'], 48)}** · {state}\nFID `{r['fid']}`")
                     options.append(discord.SelectOption(label=str(r["nickname"] or "未填暱稱")[:80].replace("\n", " "), value=str(r["fid"]), description=f"{state} · FID {r['fid']}"[:100], default=r["fid"] == self.selected))
-                embed.add_field(name=filters, value="\n".join(lines)[:1024], inline=False)
+                embed.add_field(name=filters, value=visible_lines(lines), inline=False)
                 view.select("選擇一位成員", options, "member", row=2)
             else:
                 embed.add_field(name=filters, value="沒有符合的成員。可清除篩選或新增成員。", inline=False)
@@ -155,15 +171,11 @@ class HubSession:
             view.button("上一頁", "prev", row=4, disabled=self.page == 0)
             view.button("下一頁", "next", row=4, disabled=self.page + 1 == pages)
         view.button("重新整理", "refresh", row=4)
-        view.button("返回設定", "back", row=4)
+        if not return_button(self, view, 4):
+            view.button("返回設定", "back", row=4)
         if status:
             embed.description = (embed.description or "") + "\n\n" + status
-        if interaction.response.is_done():
-            await interaction.edit_original_response(content=None, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-        elif interaction.message is not None:
-            await interaction.response.edit_message(content=None, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-        else:
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        await render_private(interaction, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
 
     def current(self, interaction):
         allowed = self.scope(interaction)
@@ -195,6 +207,7 @@ class HubView(discord.ui.View):
 
     async def interaction_check(self, interaction):
         try:
+            check_version(self.session, self)
             self.session.scope(interaction)
             return True
         except (RosterError, sqlite3.Error) as exc:
@@ -208,7 +221,11 @@ class HubView(discord.ui.View):
     async def action(self, interaction, action, value=None):
         s = self.session
         try:
+            check_version(self.session, self)
             allowed = s.scope(interaction)
+            if action == "resume":
+                await resume(s, interaction)
+                return
             if action == "back":
                 await interaction.client.get_cog("Alliance")._show_settings_menu(interaction, from_button=True)
                 return
@@ -229,8 +246,10 @@ class HubView(discord.ui.View):
                 s.current(interaction)
             elif action == "prev":
                 s.page -= 1
+                s.selected = None
             elif action == "next":
                 s.page += 1
+                s.selected = None
             elif action == "aprev":
                 s.alliance_page -= 1
             elif action == "anext":
@@ -242,8 +261,8 @@ class HubView(discord.ui.View):
             elif action == "clear":
                 s.missing, s.query, s.page, s.selected = False, "", 0, None
             elif action == "history":
-                from .member_history_hub import open_member_history
-                await open_member_history(interaction,s.aid)
+                from .member_history_hub import AuditSession
+                await visit(s, AuditSession(interaction, s.aid), interaction, ("成員中心", "members"))
                 return
             elif action == "requests":
                 await RequestView(s).show(interaction)
@@ -266,6 +285,7 @@ class HubModal(discord.ui.Modal):
         title = {"add":"新增／登記成員", "edit":"編輯成員", "search":"搜尋成員", "remove":"確認移除成員"}[action]
         super().__init__(title=title, custom_id=PREFIX+"modal:"+action+":"+secrets.token_hex(8), timeout=300)
         self.session, self.action, self.member, self.aid = session, action, member, session.aid
+        self.panel_version = panel_version(session)
         if action == "search":
             self.query = discord.ui.TextInput(label="暱稱、FID 或 #州別", default=session.query or None, required=False, max_length=80)
             self.add_item(self.query)
@@ -285,6 +305,7 @@ class HubModal(discord.ui.Modal):
     async def on_submit(self, interaction):
         s = self.session
         try:
+            check_version(self.session, self)
             allowed = s.scope(interaction)
             if s.aid != self.aid:
                 raise RosterError("聯盟畫面已切換，請重新選擇成員。")
@@ -296,6 +317,13 @@ class HubModal(discord.ui.Modal):
                                          self.furnace.value, actor=interaction.user.id, admin=True, allowed=allowed)
                 s.selected = int(self.fid.value) if outcome in {"created","updated","moved"} else None
                 s.query, s.missing = "", False
+                s.page = 0
+                if s.selected is not None:
+                    _, roster = STORE.members(s.guild, self.aid, allowed)
+                    for idx, row in enumerate(filtered_members(roster)):
+                        if row["fid"] == s.selected:
+                            s.page = idx // MEMBER_PAGE_SIZE
+                            break
                 status = registration_notice(outcome)
             elif self.action == "edit":
                 STORE.edit(s.guild, self.aid, self.member["fid"], self.name.value, self.state.value, self.furnace.value, allowed, expected=self.member, actor=interaction.user.id)
@@ -314,6 +342,8 @@ class HubModal(discord.ui.Modal):
 
 
 class RequestView(HubView):
+    bind_target = True
+
     def __init__(self, session):
         super().__init__(session)
         self.page, self.selected = 0, None
@@ -326,7 +356,13 @@ class RequestView(HubView):
         if selected is None:
             self.selected = None
         self.clear_items()
-        embed = discord.Embed(title="登記／移轉審核", description=f"{len(rows)} 筆待審核。跨伺服器需原聯盟及新聯盟雙方核准。", color=COLOR)
+        def needs_approval(row):
+            return any(row[side + "_by"] is None for side in row["sides"])
+
+        pending = sum(needs_approval(r) for r in rows)
+        embed = discord.Embed(title="登記／移轉審核",
+                              description=f"未結案 {len(rows)} 筆 · 需我方核准 {pending} 筆 · 等待對方 {len(rows)-pending} 筆。\n跨伺服器需原聯盟及新聯盟雙方核准。",
+                              color=COLOR)
         if status:
             embed.description += "\n" + status
         if page:
@@ -336,58 +372,75 @@ class RequestView(HubView):
                 side = "／".join("原聯盟" if x=="source" else "新聯盟" for x in r["sides"])
                 lines.append(f"**{clean(r['nickname'],40)}** · FID `{r['fid']}` · #{r['kid']}\n{side} · 原方 {'✓' if r['source_by'] else '待審'}／新方 {'✓' if r['target_by'] else '待審'}")
                 options.append(discord.SelectOption(label=f"{str(r['nickname'])[:60]} · {r['fid']}"[:100],value=str(r["id"]),default=self.selected==r["id"]))
-            embed.add_field(name="申請資料（由登記者提供）",value="\n".join(lines)[:1024],inline=False)
+            embed.add_field(name="申請資料（由登記者提供）",value=visible_lines(lines),inline=False)
             self.select("選擇申請",options,"request")
         else:
             embed.add_field(name="待審核",value="目前沒有待審核申請。",inline=False)
         if selected:
-            embed.add_field(name="已選取",value=f"FID `{selected['fid']}` · #{selected['kid']}\n請核對遊戲資料後審核。",inline=False)
-        self.button("核准", "approve", row=1, disabled=selected is None,style=discord.ButtonStyle.success)
+            hint = "請核對遊戲資料後審核。" if needs_approval(selected) else "我方已核准，等待對方審核。"
+            embed.add_field(name="已選取",value=f"FID `{selected['fid']}` · #{selected['kid']}\n{hint}",inline=False)
+        self.button("核准", "approve", row=1, disabled=selected is None or not needs_approval(selected),style=discord.ButtonStyle.success)
         self.button("拒絕", "reject", row=1, disabled=selected is None,style=discord.ButtonStyle.danger)
         self.button("上一頁","rp",row=2,disabled=self.page==0)
         self.button("下一頁","rn",row=2,disabled=self.page+1==pages)
         self.button("返回成員中心","return",row=2)
+        return_button(self.session, self, 2)
         try:
             player_count=len(PlayerStore(roster=STORE).review_rows(self.session.guild,allowed))
         except sqlite3.Error:
             player_count=0
         self.button(f"玩家身分審核 ({player_count})","player_review",row=3,
                     style=discord.ButtonStyle.primary if player_count else discord.ButtonStyle.secondary)
-        await interaction.response.edit_message(embed=embed,view=self,allowed_mentions=discord.AllowedMentions.none())
+        await render_private(interaction,embed=embed,view=self,allowed_mentions=discord.AllowedMentions.none())
 
     async def action(self, interaction, action, value=None):
         try:
+            check_version(self.session, self)
             allowed = self.session.scope(interaction)
+            # Never reuse a view for a different selected application. An
+            # already dispatched callback must retain its original target.
+            fresh = RequestView(self.session)
+            fresh.page, fresh.selected = self.page, self.selected
             status=None
+            if action == "resume":
+                await resume(self.session, interaction)
+                return
             if action == "return":
+                self.replaced = True
                 await self.session.show(interaction)
                 return
             if action == "player_review":
-                from .player_hub import open_player_hub
-                await open_player_hub(interaction,admin=True)
+                from .player_hub import Session
+                self.session.last_request = (self.page, self.selected)
+                await visit(self.session, Session(interaction, admin=True), interaction,
+                            ("移轉審核", "transfers"), return_method="restore_requests")
+                self.replaced = True
                 return
             if action == "request":
-                self.selected=int(value)
+                fresh.selected=int(value)
             elif action in {"approve","reject"}:
-                if self.selected is None:
+                if fresh.selected is None:
                     raise RosterError("請先選擇申請。")
-                result=STORE.review_request(self.session.guild,self.selected,actor=interaction.user.id,
+                result=STORE.review_request(self.session.guild,fresh.selected,actor=interaction.user.id,
                                             allowed=allowed,approve=action=="approve")
                 status={"approved":"✅ 已完成登記／移轉。", "rejected":"已拒絕，原有資料不變。",
                         "waiting":"已核准此方，等待另一方審核。", "stale":"資料已經變更，請重新登記。"}[result]
-                self.selected=None
+                fresh.selected=None
             elif action=="rp":
-                self.page-=1
-                self.selected=None
+                fresh.page-=1
+                fresh.selected=None
             elif action=="rn":
-                self.page+=1
-                self.selected=None
-            await self.show(interaction,status)
+                fresh.page+=1
+                fresh.selected=None
+            self.replaced = True
+            await fresh.show(interaction,status)
         except (RosterError,sqlite3.Error) as exc:
             await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請重新整理。")
 
 
 class TransferView(HubView):
+    bind_target = True
+
     def __init__(self, session, member, source):
         super().__init__(session)
         self.member, self.source = member, source
@@ -396,7 +449,10 @@ class TransferView(HubView):
 
     async def show(self, interaction):
         allowed = self.session.scope(interaction)
-        targets = [a for a in STORE.alliances_for(self.session.guild, allowed) if a["alliance_id"] != self.source]
+        alliances = STORE.alliances_for(self.session.guild, allowed)
+        if self.source not in {a["alliance_id"] for a in alliances}:
+            raise RosterError("已無權管理原聯盟。")
+        targets = [a for a in alliances if a["alliance_id"] != self.source]
         self.clear_items()
         page, self.page, pages = page_slice(targets, self.page, 25)
         if self.target not in {a["alliance_id"] for a in targets}:
@@ -409,25 +465,31 @@ class TransferView(HubView):
         embed = discord.Embed(title="轉移成員", description=f"**{clean(self.member['nickname'])}** · FID `{self.member['fid']}`\n目標：{target_name}\n州別及既有兌換歷史不會被修改。", color=COLOR)
         self.button("確認轉移", "confirm", row=2, disabled=self.target is None, style=discord.ButtonStyle.success)
         self.button("取消", "cancel", row=2)
-        await interaction.response.edit_message(embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+        await render_private(interaction,embed=embed,view=self,allowed_mentions=discord.AllowedMentions.none())
 
     async def action(self, interaction, action, value=None):
         try:
+            check_version(self.session, self)
             allowed = self.session.scope(interaction)
             if action == "cancel":
+                self.replaced = True
                 await self.session.show(interaction)
             elif action == "confirm":
                 STORE.transfer(self.session.guild, self.source, self.target, self.member["fid"], allowed, actor=interaction.user.id, expected=self.member)
+                self.replaced = True
                 self.session.selected = None
                 await self.session.show(interaction, "✅ 成員已轉移。")
             else:
+                fresh = TransferView(self.session, self.member, self.source)
+                fresh.page = self.page
                 if action == "target":
-                    self.target = int(value)
+                    fresh.target = int(value)
                 elif action == "tp":
-                    self.page -= 1
+                    fresh.page -= 1
                 elif action == "tn":
-                    self.page += 1
-                await self.show(interaction)
+                    fresh.page += 1
+                self.replaced = True
+                await fresh.show(interaction)
         except (RosterError, sqlite3.Error) as exc:
             await notice(interaction, str(exc) if isinstance(exc, RosterError) else "資料庫暫時無法寫入，請重新整理確認。")
 

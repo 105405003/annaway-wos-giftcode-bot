@@ -5,6 +5,8 @@ import secrets
 import sqlite3
 
 import discord
+from utils.panel_navigation import check_current, visit, return_button, resume
+from utils.discord_panel import defer_private
 from .member_hub import permission_scope,notice,clean,COLOR
 from .gift_hub import respond,GiftSession
 from utils.member_management_v2 import RosterError,page_slice,positive
@@ -35,14 +37,6 @@ ISSUES={
 SEVERITY={"critical":("優先安全檢查","Safety first"),"review":("建議核對","Needs review"),"routine":("一般待辦","Routine")}
 ISSUE_FILTERS={"all":("全部建議","All actions"),"critical":("優先安全檢查","Safety first"),"review":("建議核對","Needs review"),"routine":("一般待辦","Routine")}
 
-def private_origin(i):
-    return bool(getattr(getattr(getattr(i,"message",None),"flags",None),"ephemeral",False))
-
-async def defer_private(i):
-    if not i.response.is_done() and hasattr(i.response,"defer"):
-        if private_origin(i):await i.response.defer()
-        else:await i.response.defer(ephemeral=True,thinking=True)
-
 def bar(held,total):
     if not total:return "—"
     filled=min(10,max(0,int(10*held/total)))
@@ -64,7 +58,9 @@ class PortfolioSession:
         self.code_page=0;self.page=0;self.filter="all";self.rev=0;self.lock=asyncio.Lock()
     def t(self,zh,en):return en if self.lang=="en" else zh
     def label(self,p):return self.t(*p)
-    def scope(self,i):return permission_scope(i,self.owner,self.guild)
+    def scope(self,i):
+        check_current(self)
+        return permission_scope(i,self.owner,self.guild)
     def check(self,i,rev):
         scope=self.scope(i)
         if rev!=self.rev:raise RosterError(self.t("畫面已更新，請使用最新畫面。","This view is stale. Use the latest view."))
@@ -83,6 +79,7 @@ class PortfolioSession:
         if self.scope(i)!=allowed:raise RosterError(self.t("管理範圍已變更，請重新開啟。","Permissions changed. Reopen the dashboard."))
         self.code_page=data["code_page"];self.rev+=1
         v=PortfolioView(self,self.rev)
+        routed = getattr(self, "navigation", None) is not None
         title=self.t("跨聯盟營運工作台","Alliance operations")
         scope=self.t("全部州別","All states") if self.state is None else f"#{self.state}"
         embed=discord.Embed(title=title,description=f"{self.label(TABS[self.tab])} · {scope}",color=COLOR)
@@ -147,14 +144,18 @@ class PortfolioSession:
             embed.add_field(name=self.t("全部碼｜目前聯盟工作","All codes · scoped alliance jobs"),value=self.queue(data["queue"]),inline=False)
             embed.set_footer(text=self.t(f"禮品碼 {self.code_page+1}/{data['code_pages']} 頁 · 清單 {self.page+1}/{pages} 頁｜僅本機紀錄；曾驗證 ≠ 仍有效",
                                         f"Codes {self.code_page+1}/{data['code_pages']} · List {self.page+1}/{pages} · Local records only; validated ≠ still valid"))
-            v.button(self.t("碼庫◀","Codes ◀"),"cprev",3,disabled=self.code_page==0)
-            v.button(self.t("碼庫▶","Codes ▶"),"cnext",3,disabled=self.code_page+1>=data["code_pages"])
-            v.button(self.t("清單◀","List ◀"),"prev",3,disabled=self.page==0)
-            v.button(self.t("清單▶","List ▶"),"next",3,disabled=self.page+1>=pages)
+            if data["code_pages"] > 1 or not routed:
+                v.button(self.t("碼庫◀","Codes ◀"),"cprev",3,disabled=self.code_page==0)
+                v.button(self.t("碼庫▶","Codes ▶"),"cnext",3,disabled=self.code_page+1>=data["code_pages"])
+            if pages > 1 or not routed:
+                v.button(self.t("清單◀","List ◀"),"prev",3,disabled=self.page==0)
+                v.button(self.t("清單▶","List ▶"),"next",3,disabled=self.page+1>=pages)
         for k,label in TABS.items():v.button(self.label(label),k,0,style=discord.ButtonStyle.primary if self.tab==k else discord.ButtonStyle.secondary)
-        v.button("EN" if self.lang=="zh" else "中文","language",0)
-        v.button(self.t("州別篩選","State filter"),"state",4)
-        v.button(self.t("清除州別","Clear state"),"clear",4,disabled=self.state is None)
+        v.button("EN" if self.lang=="zh" else "中文","language",3 if routed else 0)
+        return_button(self,v,0)
+        v.button(self.t("州別篩選","State filter") if self.state is None else f"#{self.state}","state",4)
+        if self.state is not None or not routed:
+            v.button(self.t("清除州別","Clear state"),"clear",4,disabled=self.state is None)
         v.button(self.t("重新整理","Refresh"),"refresh",4)
         v.button(self.t("單碼總覽","Single-code"),"back",4)
         v.button(self.t("系統監控","Monitor"),"monitor",4)
@@ -173,7 +174,7 @@ class PortfolioView(discord.ui.View):
         for n,(label,value,*description) in enumerate(options):
             token=f"{action}:{n}";self.values[token]=value
             choices.append(discord.SelectOption(label=str(label)[:100],value=token,
-                description=str(description[0])[:100] if description else None))
+                default=(action=="filter" and value==self.s.filter),description=str(description[0])[:100] if description else None))
         m=discord.ui.Select(placeholder=placeholder,options=choices,row=row,custom_id=PREFIX+action)
         async def callback(i):await self.action(i,action,m.values[0])
         m.callback=callback;self.add_item(m)
@@ -194,8 +195,12 @@ class PortfolioView(discord.ui.View):
                     if token not in self.values or not token.startswith(action+":"):raise RosterError(s.t("請使用最新選單。","Use the latest menu."))
                     value=self.values[token]
                 await defer_private(i)
+                if action=="resume":
+                    await resume(s,i);s.rev+=1;return
                 if action in TABS:s.tab=action;s.page=0
-                elif action=="language":s.lang="en" if s.lang=="zh" else "zh"
+                elif action=="language":
+                    s.lang="en" if s.lang=="zh" else "zh"
+                    if getattr(s,"navigation",None):s.navigation.root.lang=s.lang
                 elif action=="filter":s.filter=value;s.page=0
                 elif action=="clear":s.state=None;s.page=0
                 elif action in {"cprev","cnext"}:s.code_page+=-1 if action=="cprev" else 1;s.page=0
@@ -208,13 +213,15 @@ class PortfolioView(discord.ui.View):
                         if s.scope(i)!=allowed:raise RosterError(s.t("權限已變更。","Permission changed."))
                     from .ops_hub import OpsSession
                     ns=OpsSession(s.cog,i,value if action=="code" else None);ns.state=s.state
-                    await ns.show(i);s.rev+=1;return
+                    await visit(s,ns,i,("工作台","workbench"));s.rev+=1;return
                 elif action=="monitor":
-                    from .system_monitor_hub import open_monitor_hub
-                    await open_monitor_hub(s.cog,i);s.rev+=1;return
+                    from .system_monitor_hub import MonitorSession
+                    await visit(s,MonitorSession(s.cog,i),i,("工作台","workbench"));s.rev+=1;return
                 elif action=="alliance":
                     STORE.dashboard.roster.members(s.guild,value,allowed)
-                    ns=GiftSession(s.cog,i);ns.aid=value;await ns.show(i);s.rev+=1;return
+                    ns=GiftSession(s.cog,i);ns.aid=value
+                    await visit(s,ns,i,("工作台","workbench"),status=s.t("已切換為聯盟全部州別；兌換以確認頁範圍為準。","Alliance view includes all states; confirm the redemption scope before submitting.") if s.state is not None else None)
+                    s.rev+=1;return
                 elif action=="issue":
                     await self.open_issue(i,value,allowed);s.rev+=1;return
                 elif action!="refresh":raise RosterError(s.t("未知操作。","Unknown action."))
@@ -225,26 +232,26 @@ class PortfolioView(discord.ui.View):
         s=self.s;kind=r["kind"]
         if r["aid"] is None:
             if kind in {"queue_unavailable","schedule_recovery","schedule_validation"}:
-                from .system_monitor_hub import open_monitor_hub
-                await open_monitor_hub(s.cog,i)
+                from .system_monitor_hub import MonitorSession
+                await visit(s,MonitorSession(s.cog,i),i,("工作台","workbench"))
             else:
                 from .ops_hub import OpsSession
                 ns=OpsSession(s.cog,i);ns.job_filter="attention" if kind=="attention" else "all"
-                await ns.jobs(i)
+                await visit(s,ns,i,("工作台","workbench"),method="jobs")
             return
         STORE.dashboard.roster.members(s.guild,r["aid"],allowed)
         if s.scope(i)!=allowed:raise RosterError(s.t("權限已變更。","Permission changed."))
         if kind=="missing_state":
             from .member_hub import HubSession
             ns=HubSession(i);ns.aid=r["aid"];ns.missing=True
-            await ns.show(i);return
+            await visit(s,ns,i,("工作台","workbench"));return
         ns=GiftSession(s.cog,i);ns.aid=r["aid"]
         if r["code"] is None:
-            await ns.show(i);return
+            await visit(s,ns,i,("工作台","workbench"));return
         ns.code=r["code"];ns.reset_details("retry" if kind=="retry" else "new" if kind=="new" else "unheld")
         ns.state_filter=s.state
         if len(r["reasons"])==1:ns.reason_filter=r["reasons"][0]
-        await ns.details(i)
+        await visit(s,ns,i,("工作台","workbench"),method="details")
 
 class StateModal(discord.ui.Modal):
     def __init__(self,s,rev):

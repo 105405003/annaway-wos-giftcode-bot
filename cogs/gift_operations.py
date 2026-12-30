@@ -755,6 +755,13 @@ class GiftOperations(commands.Cog):
                 if not self.system_monitor_loop.is_running():
                     self.system_monitor_loop.start()
                 self.logger.info("GiftOps: Phase 11 monitoring ready")
+            # This checks the local command tree on this exact process. A
+            # successful Discord sync still needs client-side verification.
+            from .operations_home import open_operations_home, HOME_VERSION
+            if HOME_VERSION == "20.1" and callable(open_operations_home) and self.bot.tree.get_command("operations") is not None:
+                self.logger.info("GiftOps: Phase 20.1 operations home ready / PID %s", os.getpid())
+            else:
+                self.logger.error("GiftOps: operations home not registered in local command tree")
             self.logger.info("GiftOps Cog: on_ready setup finished successfully.")
 
         except sqlite3.Error as db_err:
@@ -2148,10 +2155,10 @@ class GiftOperations(commands.Cog):
     async def gifts_command(self, interaction: discord.Interaction):
         await self.show_gift_menu(interaction)
 
-    @app_commands.command(name="operations", description="跨聯盟多碼營運工作台、優先處理建議")
+    @app_commands.command(name="operations", description="營運首頁：優先核對、成員審核、禮品碼與任務進度")
     async def operations_command(self, interaction: discord.Interaction):
-        from .portfolio_hub import open_portfolio_hub
-        await open_portfolio_hub(self, interaction)
+        from .operations_home import open_operations_home
+        await open_operations_home(self, interaction)
 
     @app_commands.command(name="health", description="系統健康中心：州別、近期結果、佇列及頻道診斷")
     async def health_command(self, interaction: discord.Interaction):

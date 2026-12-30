@@ -4,9 +4,10 @@ import logging
 import secrets
 import sqlite3
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import discord
+from utils.panel_navigation import check_current, return_button, resume
+from utils.discord_panel import TZ, defer_private, render_private
 
 from .member_hub import notice, clean, permission_scope, COLOR
 from utils.member_management_v2 import RosterError, page_slice
@@ -19,29 +20,14 @@ STORE=PlayerStore()
 PREFIX="annaway_player:"
 STATUS={"pending":"待審核","approved":"已核准","rejected":"未核准","cancelled":"已撤回","expired":"已逾期"}
 VALIDATION={"validated":"曾驗證有效","invalid":"無效／過期","pending":"待驗證"}
-TZ=ZoneInfo("Asia/Taipei")
 
 def stamp(epoch):
     if epoch is None:return "尚無紀錄"
     try:return datetime.fromtimestamp(epoch,timezone.utc).astimezone(TZ).strftime("%m/%d %H:%M")
     except (ValueError,OverflowError,OSError,TypeError):return "時間未知"
 
-def private_origin(i):
-    return bool(i.message is not None and getattr(getattr(i.message,"flags",None),"ephemeral",False))
-
-async def defer_private(i):
-    if not i.response.is_done() and hasattr(i.response,"defer"):
-        if private_origin(i):await i.response.defer()
-        else:await i.response.defer(ephemeral=True,thinking=True)
-
 async def render(i,embed,view):
-    args=dict(embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
-    if i.response.is_done():
-        await i.edit_original_response(content=None,**args)
-    elif private_origin(i):
-        await i.response.edit_message(content=None,**args)
-    else:
-        await i.response.send_message(ephemeral=True,**args)
+    await render_private(i,embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
 
 def label(value,limit=80):
     return str(value or "未命名").replace("\n"," ")[:limit]
@@ -57,6 +43,7 @@ class Session:
         self.fid=None;self.aid=None;self.revision=0;self.lock=asyncio.Lock();self.history_filter="all"
 
     def scope(self,i):
+        check_current(self)
         if self.guild is None or i.guild_id!=self.guild or i.user.id!=self.owner:
             raise RosterError("請在原伺服器開啟自己的玩家中心。")
         if self.admin:return permission_scope(i,self.owner,self.guild)
@@ -115,7 +102,7 @@ class Session:
                 if selected:embed.add_field(name="目前選取",value=f"Discord 帳號 ID：`{selected['discord_id']}`\nFID：`{selected['fid']}`",inline=False)
                 view.button("解除綁定","admin_unlink",2,disabled=selected is None,style=discord.ButtonStyle.danger)
             view.pages(self.page,pages,3)
-            view.button("成員中心","members",4)
+            if not return_button(self,view,4):view.button("成員中心","members",4)
             embed.set_footer(text=f"第 {self.page+1}/{pages} 頁 · 只顯示有管理權限的聯盟")
         elif self.tab=="join":
             rows=await asyncio.to_thread(STORE.roster.alliances_for,self.guild)
@@ -210,7 +197,11 @@ class PortalView(discord.ui.View):
                     if action=="unlink" and (s.admin or s.tab!="home"):raise RosterError("請重新選擇角色。")
                     await i.response.send_modal(PortalModal(s,self.revision,action,s.selected));return
                 await defer_private(i)
+                if s.scope(i) != allowed:
+                    raise RosterError("管理權限已變更，請重新開啟玩家中心。")
                 message=None
+                if action=="resume" and s.admin:
+                    await resume(s,i);s.revision+=1;return
                 if action=="members" and s.admin:
                     from .member_hub import open_member_hub
                     await open_member_hub(i);s.revision+=1;return
@@ -257,6 +248,8 @@ class PortalModal(discord.ui.Modal):
             async with s.lock:
                 s.check(i,self.revision);allowed=s.scope(i)
                 await defer_private(i)
+                if s.scope(i) != allowed:
+                    raise RosterError("管理權限已變更，請重新開啟玩家中心。")
                 if self.action=="register":
                     await asyncio.to_thread(STORE.submit,s.guild,self.key,s.owner,self.fid.value,self.name.value,self.state.value)
                     s.change("requests");message="申請已送出或已有待審申請。核准前不會改動既有名單。"

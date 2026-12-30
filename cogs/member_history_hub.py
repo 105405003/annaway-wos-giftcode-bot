@@ -4,16 +4,16 @@ import logging
 import secrets
 import sqlite3
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import discord
+from utils.panel_navigation import check_current, return_button, resume
+from utils.discord_panel import TZ, defer_private, render_private
 from .member_hub import STORE, COLOR, clean, notice, permission_scope
 from utils.member_management_v2 import RosterError, page_slice
 from utils.gift_redemption_v2 import normalize_state
 
 log=logging.getLogger(__name__)
 PREFIX="annaway_history:"
-TZ=ZoneInfo("Asia/Taipei")
 KIND={"added":"新增","edited":"資料修改","arrived":"轉入","departed":"轉出","removed":"移除"}
 SOURCE={"legacy_registration":"簡易登記","registration":"成員登記","member_add":"新增成員",
         "member_edit":"成員編輯","member_transfer":"管理員移轉","member_remove":"移除成員",
@@ -48,19 +48,8 @@ def details(row):
         result.append(f"{name(row[side+'_name'])}｜{state(row[side+'_state'])}｜熔爐 {furnace(row[side+'_furnace'])}")
     return "\n".join(result)[:1024]
 
-def private_origin(i):
-    return bool(i.message is not None and getattr(getattr(i.message,"flags",None),"ephemeral",False))
-
-async def defer_private(i):
-    if not i.response.is_done() and hasattr(i.response,"defer"):
-        if private_origin(i):await i.response.defer()
-        else:await i.response.defer(ephemeral=True,thinking=True)
-
 async def render(i,embed,view):
-    args=dict(embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
-    if i.response.is_done():await i.edit_original_response(content=None,**args)
-    elif private_origin(i):await i.response.edit_message(content=None,**args)
-    else:await i.response.send_message(ephemeral=True,**args)
+    await render_private(i,embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
 
 class AuditSession:
     def __init__(self,i,aid=None):
@@ -68,7 +57,9 @@ class AuditSession:
         self.category="all";self.days=30;self.query="";self.page=0;self.alliance_page=0
         self.revision=0;self.lock=asyncio.Lock()
 
-    def scope(self,i):return permission_scope(i,self.owner,self.guild)
+    def scope(self,i):
+        check_current(self)
+        return permission_scope(i,self.owner,self.guild)
 
     def check(self,i,revision):
         allowed=self.scope(i)
@@ -93,7 +84,7 @@ class AuditSession:
                 v.button("上一頁","aprev",1,disabled=self.alliance_page==0)
                 v.button("下一頁","anext",1,disabled=self.alliance_page+1>=pages)
             else:embed.add_field(name="沒有可管理聯盟",value="若需要權限，請聯絡管理員。",inline=False)
-            v.button("成員中心","back",4)
+            if not return_button(self,v,4):v.button("成員中心","back",4)
         else:
             alliance,result=await asyncio.to_thread(STORE.audit_history,self.guild,self.aid,allowed,
                                    category=self.category,query=self.query,days=self.days,index=self.page,size=5)
@@ -113,7 +104,7 @@ class AuditSession:
             v.button("下一頁","next",2,disabled=self.page+1>=result["pages"])
             v.button("重新整理","refresh",2)
             v.button("清除篩選","clear",3,disabled=self.category=="all" and self.days==30 and not self.query)
-            v.button("成員中心","back",4)
+            if not return_button(self,v,4):v.button("成員中心","back",4)
             embed.set_footer(text=f"第 {self.page+1}/{result['pages']} 頁 · 台灣時間 · 僅已完成的受監管名單異動")
         if self.scope(i)!=allowed:raise RosterError("權限已變更，請重新開啟。")
         await render(i,embed,v)
@@ -142,6 +133,8 @@ class AuditView(discord.ui.View):
                     if s.aid is None:raise RosterError("請先選擇聯盟。")
                     await i.response.send_modal(SearchModal(s,self.revision));return
                 await defer_private(i)
+                if action=="resume":
+                    await resume(s,i);s.revision+=1;return
                 if action=="back":
                     from .member_hub import open_member_hub
                     s.revision+=1;await open_member_hub(i);return
