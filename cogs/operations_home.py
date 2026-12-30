@@ -15,7 +15,7 @@ from utils.panel_navigation import Navigation, check_current, visit
 from utils.portfolio_dashboard import technical_actions
 from utils.system_monitor import runtime_state
 
-HOME_VERSION = "20.1"
+HOME_VERSION = "20.2"
 STORE = OperationsHomeStore()
 LOG = logging.getLogger(__name__)
 PREFIX = "annaway_home:"
@@ -66,8 +66,8 @@ class HomeSession:
         if message:
             embed.description = message + "\n" + embed.description
         stamp = datetime.fromtimestamp(data["now"], TZ).strftime("%m/%d %H:%M")
-        embed.set_footer(text=self.t(f"v{HOME_VERSION} · 台灣時間 {stamp} · 本機紀錄 · 逾時請用 /operations",
-                                     f"v{HOME_VERSION} · {stamp} Taipei · Local records · Reopen with /operations"))
+        embed.set_footer(text=self.t(f"v{HOME_VERSION} · 台灣 {stamp} · 逾時重開 /operations",
+                                     f"v{HOME_VERSION} · {stamp} Taipei · Reopen /operations"))
         view.button(self.t("重新整理", "Refresh"), "refresh", 4)
         view.button("中文" if self.lang == "en" else "EN", "language", 4)
         if self.section == "home":
@@ -81,7 +81,7 @@ class HomeSession:
         t = self.t
         n = len(data["scope"])
         embed = discord.Embed(title=t("營運首頁", "Operations home"), color=COLOR,
-                              description=t(f"可管理聯盟 **{n}** 個　·　現有成員 **{data['members']}** 人",
+                              description=t(f"管理 **{n}** 個聯盟 · **{data['members']}** 位成員",
                                             f"**{n}** managed alliances · **{data['members']}** current members"))
         if not n:
             embed.description = t("目前沒有可管理的聯盟。請從設定建立聯盟，或請管理員確認你的管理範圍。",
@@ -115,51 +115,86 @@ class HomeSession:
             embed.add_field(name=t("優先核對", "Check first"), value="\n".join(warnings), inline=False)
             if len(warnings) > int(bool(unknown)):
                 tasks.append(("monitor", t("檢查系統與排程", "Inspect system and schedules")))
-        def number(key):
-            return str(data[key]) if data[key] is not None else t("無法讀取", "Unavailable")
-        members = t(f"玩家身分待審 **{number('players')}**　·　移轉未結案 **{number('moves')}**\n待補州別 **{data['missing']}** 人",
-                    f"Identity reviews **{number('players')}** · Open transfers **{number('moves')}**\nMissing states **{data['missing']}**")
-        waiting = data.get("waiting_moves", 0)
-        if waiting:
-            local = data["moves"] - waiting
-            members += t(f"\n移轉中有 **{local}** 筆需我方核准，**{waiting}** 筆等待對方。",
-                         f"\n**{local}** transfers need our approval · **{waiting}** waiting on the other side.")
-        embed.add_field(name=t("成員管理", "Members"), value=members, inline=False)
-        for kind, zh, en in (("players", "審核玩家身分", "Review identities"),
-                             ("moves", "查看未結案移轉", "Review open transfers"),
-                             ("missing", "補登州別", "Check missing states")):
-            if data[kind]:
-                if kind == "moves" and waiting == data["moves"]:
-                    zh, en = "查看等待對方的移轉", "Transfers awaiting the other side"
-                tasks.append((kind, f"{t(zh,en)} · {data[kind]}"))
+        # Put work the operator can do now ahead of transfers waiting on others.
+        waiting = data.get("waiting_moves") or 0
+        pending = []
         if queue["available"]:
             queued, running, attention = (counts.get(k, 0) for k in ("queued", "running", "attention"))
-            value = t(f"等待 **{queued}**　·　執行中 **{running}**　·　近 24 小時待確認 **{attention}**",
-                      f"Queued **{queued}** · Running **{running}** · Needs review (24 h) **{attention}**")
             if queue["stale"]:
-                value += t(f"\n{queue['stale']} 筆執行中任務已超過 2 小時未更新。",
-                           f"\n{queue['stale']} running jobs have not updated in over 2 hours.")
-                tasks.append(("jobs", t("查看執行中任務", "Check active jobs")))
+                pending.append(t(f"**{queue['stale']}** 筆任務超過 2 小時未更新",
+                                 f"**{queue['stale']}** jobs without updates for 2 h"))
+                tasks.append(("running", t("檢查執行中任務", "Check running jobs")))
             if attention:
-                tasks.append(("attention", t(f"查看近 24 小時待確認任務 · {attention}", f"Review jobs from the last 24 h · {attention}")))
-            embed.add_field(name=t("全部禮品碼的任務", "Jobs across all codes"), value=value, inline=False)
+                pending.append(t(f"近 24 小時待確認 **{attention}** 筆", f"Jobs to check (24 h) **{attention}**"))
+                tasks.append(("attention", t(f"查看待確認任務 · {attention} 筆", f"Review jobs (24 h) · {attention}")))
+        moves = data["moves"]
+        local = None if moves is None else moves - waiting
+        for kind, count, zh, en in (("players", data["players"], "審核玩家身分", "Review identities"),
+                                    ("moves", local, "審核移轉", "Review transfers"),
+                                    ("missing", data["missing"], "補登州別", "Check missing states")):
+            if count is None:
+                pending.append(t(zh + " · 無法讀取", en + " · Unavailable"))
+            elif count:
+                pending.append(f"{t(zh, en)} **{count}**")
+                tasks.append((kind, f"{t(zh,en)} · {count}"))
+        if waiting:
+            pending.append(t(f"等待對方核准的移轉 **{waiting}** 筆",
+                             f"Transfers waiting on the other side **{waiting}**"))
+            if not local:
+                tasks.append(("moves", t(f"查看移轉進度 · 等待對方 {waiting} 筆",
+                                         f"Awaiting the other side · {waiting}")))
+        if pending:
+            embed.add_field(name=t("待辦與追蹤", "Review and follow-up"),
+                            value="\n".join(pending), inline=False)
+        elif not warnings and data["latest"] is not None:
+            embed.description += t("\n目前沒有需要人工處理的項目。", "\nNo items currently need manual review.")
+        if queue["available"]:
+            if running or queued:
+                line = t(f"執行中 **{running}** · 等待 **{queued}**", f"Running **{running}** · Queued **{queued}**")
+                embed.add_field(name=t("所有禮品碼的任務", "Jobs across all codes"), value=line, inline=False)
+            elif not attention:
+                embed.description += t("\n目前沒有排隊或執行中的任務。", "\nNo queued or running jobs.")
         latest = data["latest"]
+        coverage = data.get("coverage")
+        title = t("近期禮品碼", "Recent codes")
         if latest:
-            value = "\n".join(f"**{clean(r['code'],45)}**　·　{clean(r['date'],16) if r['date'] else '—'}" for r in latest)
-            view.choose(t("查看單碼進度", "View progress for a code"), "code",
-                        [(r["code"], r["code"]) for r in latest], 2)
+            lines, options = [], []
+            if coverage is None:
+                title += t(" · 進度無法讀取", " · Progress unavailable")
+            elif not data["members"]:
+                title += t(" · 目前沒有成員", " · No members in scope")
+            else:
+                title += t(" · 已領／現有成員", " · Claimed / roster")
+            for row in latest:
+                code = row["code"]
+                date = clean(row["date"], 16) if row["date"] else "—"
+                detail = date
+                if coverage is not None and data["members"]:
+                    held = coverage[code]
+                    progress = f"{held}/{data['members']}"
+                    detail = t(f"已領 {progress} · {date}", f"Claimed {progress} · {date}")
+                    lines.append(f"**{clean(code, 42)}** · {progress}")
+                else:
+                    lines.append(f"**{clean(code, 42)}** · {date}")
+                options.append((code, code, detail))
+            lines.append(t("僅依本機紀錄，禮品碼可能已到期。",
+                           "Local records only. Codes may have expired."))
+            value = "\n".join(lines)
+            view.choose(t("選擇禮品碼查看聯盟進度", "Choose a code for alliance progress"),
+                        "code", options, 2)
         else:
             value = (t("暫時無法讀取碼庫。", "Catalogue unavailable.") if latest is None else
                      t("尚無曾驗證的禮品碼。", "No previously validated codes."))
-        embed.add_field(name=t("近期禮品碼 · 曾驗證，可能已到期", "Recent codes · Previously validated, may have expired"),
-                        value=value, inline=False)
-        if tasks:
-            view.choose(t("選擇要處理的項目", "Choose a review task"), "task", tasks, 0)
-        elif all(data[k] is not None for k in ("players", "moves", "latest")) and not warnings:
-            embed.description += t("\n目前沒有需要人工處理的項目。", "\nNo items currently need manual review.")
+        embed.add_field(name=title, value=value, inline=False)
+        if len(tasks) == 1:
+            view.shortcut, label = tasks[0]
+            view.button(label, "quick", 0, primary=True)
+        elif tasks:
+            view.choose(t(f"待辦 {len(tasks)} 類 · 優先處理 {tasks[0][1]}",
+                          f"{len(tasks)} categories · {tasks[0][1]} first"), "task", tasks, 0)
         view.button(t("成員中心", "Members"), "members", 1)
         view.button(t("單碼總覽", "One code"), "gifts", 1)
-        view.button(t("多碼工作台", "Multi-code"), "portfolio", 1, primary=True)
+        view.button(t("多碼工作台", "Multi-code"), "portfolio", 1, primary=not tasks)
         view.button(t("任務中心", "Jobs"), "jobs", 3)
         view.button(t("聯盟健康", "Health"), "health", 3)
         view.button(t("系統監控", "Monitor"), "monitor", 3)
@@ -207,6 +242,7 @@ class HomeView(discord.ui.View):
         # delayed choice from being applied to a newer list at the same index.
         self.prefix = f"{PREFIX}{secrets.token_hex(6)}:"
         self.values, self.buttons = {}, set()
+        self.shortcut = None
 
     def button(self, label, action, row, *, disabled=False, primary=False):
         item = discord.ui.Button(label=label, row=row, disabled=disabled, custom_id=self.prefix+action,
@@ -220,13 +256,15 @@ class HomeView(discord.ui.View):
 
     def choose(self, placeholder, action, pairs, row):
         options = []
-        for n, (value, label) in enumerate(pairs):
+        for n, (value, label, *details) in enumerate(pairs):
             token = f"{action}:{n}"
             self.values[token] = value
-            options.append(discord.SelectOption(value=token, label=fit_text(str(label).replace("\n", " "), 100)))
+            options.append(discord.SelectOption(
+                value=token, label=fit_text(" ".join(str(label).split()) or "—", 100),
+                description=fit_text(details[0], 100) if details else None))
         item = discord.ui.Select(placeholder=placeholder, options=options, row=row, custom_id=self.prefix+action)
         async def callback(i):
-            await self.action(i, action, item.values[0])
+            await self.action(i, action, item.values[0] if len(item.values) == 1 else None)
         item.callback = callback
         self.add_item(item)
 
@@ -267,6 +305,9 @@ class HomeView(discord.ui.View):
                         action = value
                 elif action not in self.buttons:
                     raise RosterError(s.t("請使用目前畫面的選項。", "Use the current controls."))
+                if action == "quick":
+                    # Resolve the exact action bound to this render, never a new top task.
+                    action = self.shortcut
                 if action == "settings":
                     alliance = i.client.get_cog("Alliance")
                     if alliance is None:
@@ -276,18 +317,31 @@ class HomeView(discord.ui.View):
                         s.revision += 1
                     return
                 data = await s.read(i)
-                if data["scope"] and action in {"moves", "players", "missing", "unknown"} and data[action] == 0:
+                if data["scope"] and ((action in {"moves", "players", "missing", "unknown"}
+                                      and data[action] is None) or
+                                     (action in {"running", "attention"} and not data["queue"]["available"])):
+                    await s.show(i, data=data, message=s.t("這項資料暫時無法讀取，請稍後重新整理。",
+                                                            "This information is unavailable. Refresh to retry."))
+                    return
+                if data["scope"] and ((action in {"moves", "players", "missing", "unknown"} and data[action] == 0)
+                                      or (action == "running" and not data["queue"]["stale"])
+                                      or (action == "attention" and not data["queue"]["counts"].get("attention"))):
                     await s.show(i, data=data, message=s.t("這項待辦已處理，首頁已更新。",
                                                             "This task is resolved. Home refreshed."))
                     return
                 if not data["scope"] or action in {"home","language","refresh","prev","next","unknown","missing"}:
+                    previous = s.lang, s.section, s.page
                     if action == "language":
                         s.lang = "en" if s.lang == "zh" else "zh"
                     elif action in {"home", "unknown", "missing"}:
                         s.section, s.page = action, 0
                     elif action in {"prev", "next"}:
                         s.page += 1 if action == "next" else -1
-                    await s.show(i, data=data)
+                    try:
+                        await s.show(i, data=data)
+                    except BaseException:
+                        s.lang, s.section, s.page = previous
+                        raise
                     return
                 await self.open_target(i, data, action, value)
         except (RosterError, sqlite3.Error, ValueError) as exc:
@@ -331,15 +385,15 @@ class HomeView(discord.ui.View):
         elif action == "monitor":
             from .system_monitor_hub import MonitorSession
             child = MonitorSession(s.cog, i)
-        elif action in {"jobs", "attention", "gifts", "code"}:
+        elif action in {"jobs", "attention", "running", "gifts", "code"}:
             from .ops_hub import OpsSession
             if action == "code" and value not in {x["code"] for x in data["latest"] or []}:
                 await s.show(i, data=data, message=s.t("碼庫已更新，請重新選擇。", "Catalogue changed. Select a code again."))
                 return
             child = OpsSession(s.cog, i, value if action == "code" else None)
-            if action in {"jobs", "attention"}:
+            if action in {"jobs", "attention", "running"}:
                 method = "jobs"
-                child.job_filter = "attention" if action == "attention" else "active"
+                child.job_filter = "active" if action == "jobs" else action
         else:
             raise RosterError(s.t("請重新整理。", "Refresh the panel."))
         await visit(s, child, i, label, method=method)

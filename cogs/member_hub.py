@@ -33,6 +33,29 @@ def clean(value, limit=80):
     return fit_text(discord.utils.escape_mentions(discord.utils.escape_markdown(str(value or "未填").replace("\n", " "))), limit)
 
 
+def directory_matches(guild, alliances, query):
+    """Search a single read transaction, never fetching out-of-scope accounts."""
+    rows = []
+    with STORE.connect() as db:
+        for start in range(0, len(alliances), 250):
+            aids = [a["alliance_id"] for a in alliances[start:start + 250]]
+            placeholders = ",".join("?" for _ in aids)
+            scoped = db.execute(
+                "SELECT u.fid, u.nickname, u.kid, a.alliance_id AS aid, a.name AS team "
+                "FROM users u JOIN roster_alliances.alliance_list a "
+                "ON u.alliance = CAST(a.alliance_id AS TEXT) "
+                f"WHERE a.discord_server_id=? AND a.alliance_id IN ({placeholders})",
+                (guild, *aids),
+            )
+            rows.extend(filtered_members(scoped, query))
+    needle = query.casefold()
+    def rank(row):
+        name = str(row["nickname"] or "").casefold()
+        return (str(row["fid"]) != needle, name != needle, name,
+                str(row["team"] or "").casefold(), row["aid"], row["fid"])
+    return sorted(rows, key=rank)
+
+
 def registration_notice(outcome):
     return {
         "created":"✅ 成員已登記。",
@@ -76,6 +99,48 @@ class HubSession:
         self.query = ""
         self.missing = False
         self.selected = None
+        self.lang = "zh"
+        self.directory = ""
+        self.directory_page = 0
+
+    def t(self, zh, en):
+        return en if self.lang == "en" else zh
+
+    def show_matches(self, view, alliances):
+        t = self.t
+        rows = directory_matches(self.guild, alliances, self.directory)
+        page, self.directory_page, pages = page_slice(rows, self.directory_page, MEMBER_PAGE_SIZE)
+        count = len(rows)
+        query = clean(self.directory, 60)
+        embed = discord.Embed(title=t("跨聯盟搜尋", "Find a member"), color=COLOR,
+            description=t(f"搜尋「{query}」 · **{count}** 筆\n僅搜尋可管理的 {len(alliances)} 個聯盟。",
+                          f"“{query}” · **{count}** matches\nOnly your {len(alliances)} managed alliances."))
+        if page:
+            lines, options = [], []
+            for r in page:
+                token = secrets.token_hex(8)
+                view.matches[token] = (r["aid"], r["fid"])
+                state = f"#{r['kid']}" if state_valid(r["kid"]) else t("待補州別", "State missing")
+                label = r["nickname"] or t("未填暱稱", "Unnamed")
+                team = r["team"] or t("未命名", "Unnamed")
+                lines.append(f"**{clean(label, 34)}** · {clean(team, 22)}\nFID `{r['fid']}` · {state}")
+                options.append(discord.SelectOption(
+                    label=fit_text(f"{team} · {label}".replace("\n", " ").replace("\r", " "), 96),
+                    value=token, description=f"FID {r['fid']} · {state}"))
+            embed.add_field(name=t("核對聯盟與 FID 後選擇成員", "Check alliance and FID before choosing"),
+                            value=visible_lines(lines), inline=False)
+            view.select(t("在聯盟名單中開啟", "Open in alliance roster"), options, "match")
+            if pages > 1:
+                view.button(t("上一頁", "Prev"), "dprev", row=1, disabled=self.directory_page == 0)
+                view.button(t("下一頁", "Next"), "dnext", row=1, disabled=self.directory_page + 1 == pages)
+            embed.set_footer(text=t(f"第 {self.directory_page+1}/{pages} 頁 · 依登記資料",
+                                    f"Page {self.directory_page+1}/{pages} · Local records"))
+        else:
+            embed.description += t("\n找不到符合的成員。請改用完整 FID、部分暱稱或 #州別。",
+                                   "\nNo matches. Try the full FID, part of a name or #state.")
+        view.button(t("修改搜尋", "Edit search"), "find", row=2, style=discord.ButtonStyle.primary)
+        view.button(t("選擇聯盟", "Alliances"), "switch", row=2)
+        return embed
 
     def scope(self, interaction):
         check_current(self)
@@ -89,7 +154,8 @@ class HubSession:
         view.page, view.selected = self.last_request
         await view.show(interaction)
 
-    async def show(self, interaction, status=None):
+    async def show(self, interaction, status=None, *, match=None):
+        t = self.t
         allowed = self.scope(interaction)
         await defer_private(interaction)
         if self.scope(interaction) != allowed:
@@ -100,82 +166,143 @@ class HubSession:
         if self.aid not in available:
             self.aid = None
             self.selected = None
-        if self.aid is None and len(alliances) == 1:
+        if not alliances:
+            self.directory = ""
+        matched_roster = None
+        if match is not None:
+            aid, fid = match
+            current = STORE.members(self.guild, aid, allowed) if aid in available else None
+            # A transfer or rename after rendering must never redirect the
+            # administrator to a different team or another search result.
+            if current and self.directory and any(r["fid"] == fid for r in filtered_members(current[1], self.directory)):
+                matched_roster = current
+                self.aid, self.selected = aid, fid
+            else:
+                status = t("名單已變更，請重新選擇。", "The roster changed. Select again.")
+        if self.aid is None and len(alliances) == 1 and not self.directory:
             self.aid = alliances[0]["alliance_id"]
         view = HubView(self)
+        if self.aid is None and self.directory:
+            embed = self.show_matches(view, alliances)
+            if status:
+                embed.description += "\n" + status
+            view.button(t("重新整理", "Refresh"), "refresh", row=4)
+            if not return_button(self, view, 4):
+                view.button(t("返回設定", "Settings"), "back", row=4)
+            await render_private(interaction, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+            return
         pending_count = len(STORE.pending_requests(self.guild, allowed))
         try:
             pending_count += len(PlayerStore(roster=STORE).review_rows(self.guild,allowed))
         except sqlite3.Error:
             pass # Existing move-review hub stays available if player metadata cannot be read.
         if self.aid is None:
-            embed = discord.Embed(title="成員中心", description="選擇要管理的聯盟。" if alliances else "此伺服器沒有你可管理的聯盟。請先建立聯盟或向管理員確認權限。", color=COLOR)
+            embed = discord.Embed(title=t("成員中心", "Members"), description=(
+                t("選擇聯盟查看名單，或直接跨聯盟搜尋暱稱、FID、#州別。",
+                  "Choose an alliance or search all managed rosters by name, FID or #state.") if alliances else
+                t("此伺服器沒有你可管理的聯盟。請先建立聯盟或向管理員確認權限。",
+                  "No managed alliances. Create one or check your access.")), color=COLOR)
             page, self.alliance_page, pages = page_slice(alliances, self.alliance_page, 25)
             if page:
-                view.select("選擇聯盟", [discord.SelectOption(label=str(a["name"] or "未命名")[:100], value=str(a["alliance_id"])) for a in page], "alliance")
-                view.button("上一頁", "aprev", row=1, disabled=self.alliance_page == 0)
-                view.button("下一頁", "anext", row=1, disabled=self.alliance_page + 1 == pages)
-                embed.set_footer(text=f"聯盟 {len(alliances)} 個 · {self.alliance_page + 1}/{pages} 頁")
-            view.button(f"審核中心 ({pending_count})", "requests", row=3, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
-            view.button("異動紀錄","history",row=3)
+                view.select(t("選擇聯盟", "Choose alliance"), [discord.SelectOption(label=str(a["name"] or t("未命名", "Unnamed"))[:100], value=str(a["alliance_id"])) for a in page], "alliance")
+                if pages > 1:
+                    view.button(t("上一頁", "Prev"), "aprev", row=1, disabled=self.alliance_page == 0)
+                    view.button(t("下一頁", "Next"), "anext", row=1, disabled=self.alliance_page + 1 == pages)
+                view.button(t("跨聯盟搜尋", "Find a member"), "find", row=2, style=discord.ButtonStyle.primary)
+                embed.set_footer(text=t(f"聯盟 {len(alliances)} 個 · {self.alliance_page + 1}/{pages} 頁",
+                                        f"{len(alliances)} alliances · Page {self.alliance_page + 1}/{pages}"))
+            view.button(t(f"審核中心 ({pending_count})", f"Reviews ({pending_count})"), "requests", row=3, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
+            view.button(t("異動紀錄", "History"),"history",row=3)
         else:
-            alliance, rows = STORE.members(self.guild, self.aid, allowed)
+            alliance, rows = matched_roster or STORE.members(self.guild, self.aid, allowed)
             missing = sum(not state_valid(r["kid"]) for r in rows)
             matched = filtered_members(rows, self.query, self.missing)
+            if self.selected is not None:
+                for pos, row in enumerate(matched):
+                    if row["fid"] == self.selected:
+                        self.page = pos // MEMBER_PAGE_SIZE
+                        break
             page, self.page, pages = page_slice(matched, self.page, MEMBER_PAGE_SIZE)
             selected = next((r for r in page if r["fid"] == self.selected), None)
             if selected is None:
                 self.selected = None
-            embed = discord.Embed(title=f"{clean(alliance['name'])}｜成員中心",
-                                  description=f"**{len(rows)}** 位成員　|　**{len(rows)-missing}** 已填州別　|　**{missing}** 待補州別", color=COLOR)
+            embed = discord.Embed(title=f"{clean(alliance['name'])}｜" + t("成員中心", "Members"),
+                                  description=t(f"**{len(rows)}** 位成員 · **{len(rows)-missing}** 已填州別 · **{missing}** 待補州別",
+                                                f"**{len(rows)}** members · **{len(rows)-missing}** with state · **{missing}** missing"), color=COLOR)
             states = Counter(str(int(r["kid"])) for r in rows if state_valid(r["kid"]))
-            state_text = " · ".join(f"#{state}: {count}" for state, count in states.most_common(6)) or "尚無已填州別"
+            state_text = " · ".join(f"#{state}: {count}" for state, count in states.most_common(6)) or t("尚無已填州別", "No states recorded")
             if len(states) > 6:
-                state_text += f" · 另有 {len(states)-6} 州"
+                state_text += t(f" · 另有 {len(states)-6} 州", f" · {len(states)-6} more")
             default_state = STORE.alliance_default_state(self.guild, self.aid, allowed)
             if default_state is not None:
-                state_text += f"\n聯盟參考州別：#{default_state}（成員以個別州別為準）"
-            embed.add_field(name="州別分布", value=state_text[:1024], inline=False)
-            embed.add_field(name="自動禮品碼兌換", value=auto_status(self.aid), inline=False)
+                state_text += t(f"\n聯盟參考州別：#{default_state}（成員以個別州別為準）",
+                                f"\nAlliance reference #{default_state} · Individual states take priority")
+            embed.add_field(name=t("州別分布", "States"), value=state_text[:1024], inline=False)
+            auto = auto_status(self.aid)
+            embed.add_field(name=t("自動禮品碼兌換", "Auto redemption"), value=t(auto, {"已啟用":"Enabled","未啟用":"Disabled"}.get(auto,"Unavailable")), inline=False)
             if missing:
-                embed.add_field(name="需要處理", value="待補州別的成員無法自動兌換。點擊「待補州別」篩選。", inline=False)
-            filters = ("待補州別" if self.missing else "全部成員") + (f" · 搜尋：{clean(self.query, 40)}" if self.query else "")
+                embed.add_field(name=t("需要處理", "Action needed"), value=t("選取成員後點「編輯成員」補登州別，才能自動兌換。", "Select a member and choose Edit to add the state required for auto redemption."), inline=False)
+            filters = (t("待補州別", "Missing states") if self.missing else t("全部成員", "All members")) + (" · " + t("搜尋：","Search · ") + clean(self.query, 40) if self.query else "")
             if page:
                 lines = []
                 options = []
                 for r in page:
-                    state = f"#{r['kid']}" if state_valid(r["kid"]) else "待補州別"
+                    state = f"#{r['kid']}" if state_valid(r["kid"]) else t("待補州別", "Missing state")
                     lines.append(f"{'▸ ' if self.selected == r['fid'] else ''}**{clean(r['nickname'], 48)}** · {state}\nFID `{r['fid']}`")
                     options.append(discord.SelectOption(label=str(r["nickname"] or "未填暱稱")[:80].replace("\n", " "), value=str(r["fid"]), description=f"{state} · FID {r['fid']}"[:100], default=r["fid"] == self.selected))
                 embed.add_field(name=filters, value=visible_lines(lines), inline=False)
-                view.select("選擇一位成員", options, "member", row=2)
+                view.select(t("選擇一位成員", "Select a member"), options, "member", row=2)
             else:
-                embed.add_field(name=filters, value="沒有符合的成員。可清除篩選或新增成員。", inline=False)
-            embed.set_footer(text=f"{len(matched)} 筆 · {self.page+1}/{pages} 頁 · 依登記資料，非即時查詢 · 逾時請 /members")
+                if self.missing and not missing:
+                    empty = t("沒有待補州別的成員。", "No members with missing states.")
+                elif self.query:
+                    empty = t("沒有符合的成員。請修改搜尋或清除篩選。", "No matches. Edit your search or clear filters.")
+                else:
+                    empty = t("尚無成員。點「新增／登記」建立第一筆資料。", "No members yet. Choose Add to register the first member.")
+                embed.add_field(name=filters, value=empty, inline=False)
+            embed.set_footer(text=t(f"{len(matched)} 筆 · {self.page+1}/{pages} 頁 · 依登記資料，非即時查詢 · 逾時請 /members",
+                                    f"{len(matched)} members · Page {self.page+1}/{pages} · Local records · Reopen with /members"))
             if selected:
-                embed.add_field(name="目前選取", value=f"{clean(selected['nickname'])} · `{selected['fid']}`\n州別：{selected['kid'] if state_valid(selected['kid']) else '待補'} · 熔爐原始等級：{selected['furnace_lv'] or '未知'}", inline=False)
+                state = selected["kid"] if state_valid(selected["kid"]) else t("待補", "missing")
+                level = selected["furnace_lv"] or t("未知", "unknown")
+                embed.add_field(name=t("目前選取", "Selected"), value=f"{clean(selected['nickname'])} · `{selected['fid']}`\n" +
+                                t(f"州別：{state} · 熔爐原始等級：{level}", f"State {state} · Furnace level {level}"), inline=False)
             # Global actions first; filters precede the member selector;
             # selection-dependent operations are visually separate.
-            view.button("新增／登記", "add", row=0, style=discord.ButtonStyle.success)
-            view.button(f"審核中心 ({pending_count})", "requests", row=0, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
-            view.button("切換聯盟", "switch", row=0, disabled=len(alliances) < 2)
-            view.button("異動紀錄","history",row=0)
-            view.button("搜尋", "search", row=1)
-            view.button("全部成員" if self.missing else f"待補州別 ({missing})", "filter", row=1,
+            view.button(t("新增／登記", "Add"), "add", row=0, style=discord.ButtonStyle.success)
+            view.button(t(f"審核中心 ({pending_count})", f"Reviews ({pending_count})"), "requests", row=0, style=discord.ButtonStyle.primary if pending_count else discord.ButtonStyle.secondary)
+            if len(alliances) > 1:
+                view.button(t("切換聯盟", "Switch"), "switch", row=0)
+            view.button(t("異動紀錄", "History"),"history",row=0)
+            view.button(t("搜尋", "Search"), "search", row=1)
+            view.button(t("全部成員", "All") if self.missing else t(f"待補州別 ({missing})", f"Missing ({missing})"), "filter", row=1,
                         style=discord.ButtonStyle.primary if self.missing else discord.ButtonStyle.secondary)
-            view.button("清除篩選", "clear", row=1, disabled=not (self.query or self.missing))
+            if self.query or self.missing:
+                view.button(t("清除篩選", "Clear"), "clear", row=1)
+            if self.directory:
+                view.button(t("返回搜尋", "Results"), "results", row=1)
             if selected:
-                view.button("編輯成員", "edit", row=3)
-                view.button("轉移成員", "transfer", row=3, disabled=len(alliances) < 2)
-                view.button("移除", "remove", row=3, style=discord.ButtonStyle.danger)
-            view.button("上一頁", "prev", row=4, disabled=self.page == 0)
-            view.button("下一頁", "next", row=4, disabled=self.page + 1 == pages)
-        view.button("重新整理", "refresh", row=4)
+                view.button(t("編輯成員", "Edit"), "edit", row=3)
+                if len(alliances) > 1:
+                    view.button(t("轉移成員", "Transfer"), "transfer", row=3)
+                view.button(t("移除", "Remove"), "remove", row=3, style=discord.ButtonStyle.danger)
+            if pages > 1:
+                view.button(t("上一頁", "Prev"), "prev", row=4, disabled=self.page == 0)
+                view.button(t("下一頁", "Next"), "next", row=4, disabled=self.page + 1 == pages)
+        view.button(t("重新整理", "Refresh"), "refresh", row=4)
         if not return_button(self, view, 4):
             view.button("返回設定", "back", row=4)
         if status:
             embed.description = (embed.description or "") + "\n\n" + status
+        # Bind to the rendered selection after page clamping. A failed update
+        # can leave this view visible while the session points at another FID.
+        view.rendered_target = (self.aid, self.selected)
         await render_private(interaction, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+
+    def check_target(self, target):
+        if target != (self.aid, self.selected):
+            raise RosterError(self.t("聯盟或成員選取已變更，請重新整理並確認對象。",
+                                     "Selection changed. Refresh and confirm the member."))
 
     def current(self, interaction):
         allowed = self.scope(interaction)
@@ -190,6 +317,8 @@ class HubView(discord.ui.View):
     def __init__(self, session):
         super().__init__(timeout=600)
         self.session = session
+        self.matches = {}
+        self.rendered_target = None
 
     def button(self, label, action, row, disabled=False, style=discord.ButtonStyle.secondary):
         btn = discord.ui.Button(label=label, custom_id=PREFIX+action, row=row, disabled=disabled, style=style)
@@ -229,7 +358,16 @@ class HubView(discord.ui.View):
             if action == "back":
                 await interaction.client.get_cog("Alliance")._show_settings_menu(interaction, from_button=True)
                 return
-            if action in {"alliance", "switch"}:
+            if action in {"add", "edit", "remove", "transfer"} and self.rendered_target is not None:
+                s.check_target(self.rendered_target)
+            if action == "match":
+                if value not in self.matches or not s.directory or s.aid is not None:
+                    raise RosterError(s.t("請從最新搜尋結果重新選擇。", "Select again from the latest results."))
+                await s.show(interaction, match=self.matches[value])
+                return
+            if action in {"dprev", "dnext"}:
+                s.directory_page += 1 if action == "dnext" else -1
+            elif action in {"alliance", "switch", "results"}:
                 if action == "alliance":
                     aid = int(value)
                     if aid not in {a["alliance_id"] for a in STORE.alliances_for(s.guild, allowed)}:
@@ -237,6 +375,8 @@ class HubView(discord.ui.View):
                     s.aid = aid
                 else:
                     s.aid = None
+                if action != "results":
+                    s.directory, s.directory_page = "", 0
                 s.page = 0
                 s.query = ""
                 s.missing = False
@@ -267,7 +407,7 @@ class HubView(discord.ui.View):
             elif action == "requests":
                 await RequestView(s).show(interaction)
                 return
-            elif action in {"add", "edit", "search", "remove"}:
+            elif action in {"add", "edit", "search", "find", "remove"}:
                 selected = s.current(interaction) if action in {"edit", "remove"} else None
                 await interaction.response.send_modal(HubModal(s, action, selected))
                 return
@@ -282,12 +422,17 @@ class HubView(discord.ui.View):
 
 class HubModal(discord.ui.Modal):
     def __init__(self, session, action, member=None):
-        title = {"add":"新增／登記成員", "edit":"編輯成員", "search":"搜尋成員", "remove":"確認移除成員"}[action]
+        title = {"add":"新增／登記成員", "edit":"編輯成員", "search":session.t("搜尋成員", "Search roster"),
+                 "find":session.t("跨聯盟搜尋", "Find a member"), "remove":"確認移除成員"}[action]
         super().__init__(title=title, custom_id=PREFIX+"modal:"+action+":"+secrets.token_hex(8), timeout=300)
         self.session, self.action, self.member, self.aid = session, action, member, session.aid
         self.panel_version = panel_version(session)
-        if action == "search":
-            self.query = discord.ui.TextInput(label="暱稱、FID 或 #州別", default=session.query or None, required=False, max_length=80)
+        self.rendered_target = (self.aid, member["fid"] if member is not None else session.selected)
+        if action in {"search", "find"}:
+            query = session.directory if action == "find" else session.query
+            self.query = discord.ui.TextInput(label=session.t("暱稱、FID 或 #州別", "Name, FID or #state"),
+                                              placeholder="Anna / 123456789 / #4534",
+                                              default=query or None, required=action == "find", max_length=80)
             self.add_item(self.query)
         elif action == "remove":
             self.confirm = discord.ui.TextInput(label=f"輸入 FID {member['fid']} 確認移除", max_length=19)
@@ -309,8 +454,16 @@ class HubModal(discord.ui.Modal):
             allowed = s.scope(interaction)
             if s.aid != self.aid:
                 raise RosterError("聯盟畫面已切換，請重新選擇成員。")
-            if self.action == "search":
-                s.query, s.page, s.selected = self.query.value, 0, None
+            if self.action in {"add","edit","remove"}:
+                s.check_target(self.rendered_target)
+            if self.action == "find":
+                query = self.query.value.strip()
+                if not query or s.aid is not None:
+                    raise RosterError(s.t("請輸入暱稱、FID 或 #州別。", "Enter a name, FID or #state."))
+                s.directory, s.directory_page = query, 0
+                status = None
+            elif self.action == "search":
+                s.query, s.page, s.selected = self.query.value.strip(), 0, None
                 status = None
             elif self.action == "add":
                 outcome = STORE.register(s.guild, self.aid, self.fid.value, self.name.value, self.state.value,
@@ -318,12 +471,6 @@ class HubModal(discord.ui.Modal):
                 s.selected = int(self.fid.value) if outcome in {"created","updated","moved"} else None
                 s.query, s.missing = "", False
                 s.page = 0
-                if s.selected is not None:
-                    _, roster = STORE.members(s.guild, self.aid, allowed)
-                    for idx, row in enumerate(filtered_members(roster)):
-                        if row["fid"] == s.selected:
-                            s.page = idx // MEMBER_PAGE_SIZE
-                            break
                 status = registration_notice(outcome)
             elif self.action == "edit":
                 STORE.edit(s.guild, self.aid, self.member["fid"], self.name.value, self.state.value, self.furnace.value, allowed, expected=self.member, actor=interaction.user.id)
@@ -332,6 +479,8 @@ class HubModal(discord.ui.Modal):
                 STORE.remove(s.guild, self.aid, self.member["fid"], self.confirm.value, allowed, actor=interaction.user.id, expected=self.member)
                 s.selected = None
                 status = "✅ 已從聯盟名單移除；兌換歷史保留。"
+            # A committed mutation must not be replayed if the reply fails.
+            self.replaced = True
             await s.show(interaction, status)
         except (RosterError, sqlite3.Error) as exc:
             await notice(interaction, str(exc) if isinstance(exc, RosterError) else "資料庫暫時無法寫入，請重新整理確認。")
@@ -471,10 +620,14 @@ class TransferView(HubView):
         try:
             check_version(self.session, self)
             allowed = self.session.scope(interaction)
+            if action != "cancel":
+                self.session.check_target((self.source, self.member["fid"]))
             if action == "cancel":
                 self.replaced = True
                 await self.session.show(interaction)
             elif action == "confirm":
+                if self.target is None:
+                    raise RosterError("請先選擇目標聯盟。")
                 STORE.transfer(self.session.guild, self.source, self.target, self.member["fid"], allowed, actor=interaction.user.id, expected=self.member)
                 self.replaced = True
                 self.session.selected = None

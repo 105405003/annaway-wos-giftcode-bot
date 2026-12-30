@@ -81,7 +81,9 @@ class MemberActions(home.MonitorFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_reject_player_review_retains_roster_and_removes_home_task(self):
         before = self.members()
-        rejected = await self.click(await self.player_request(), "reject")
+        confirm = await self.click(await self.player_request(), "reject")
+        self.assertEqual(self.players.requests(101, 44)[0]["status"], "pending")
+        rejected = await self.click(confirm, "confirm_reject")
         self.assertEqual(self.players.requests(101, 44)[0]["status"], "rejected")
         self.assertEqual(self.members(), before)
         refreshed = await self.click(rejected, "resume")

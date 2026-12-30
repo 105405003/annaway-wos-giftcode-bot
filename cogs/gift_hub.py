@@ -114,8 +114,9 @@ class GiftSession:
             page,self.apage,pages=page_slice(alliances,self.apage,25)
             if page:
                 view.select("選擇聯盟",[discord.SelectOption(label=str(r["name"] or "未命名")[:100],value=str(r["alliance_id"])) for r in page],"alliance",1)
-                view.button("上一頁","aprev",2,disabled=self.apage==0)
-                view.button("下一頁","anext",2,disabled=self.apage+1>=pages)
+                if pages > 1:
+                    view.button("上一頁","aprev",2,disabled=self.apage==0)
+                    view.button("下一頁","anext",2,disabled=self.apage+1>=pages)
             else:
                 embed.description="沒有可管理的聯盟。"
         else:
@@ -128,10 +129,11 @@ class GiftSession:
             result=STORE.overview(self.guild,self.aid,self.code,allowed)
             embed.title=f"{clean(result['alliance']['name'])}｜禮品碼中心"
             queued,running=await self.queue_counts(allowed)
-            if self.scope(interaction)!=allowed:
+            if self.scope(interaction)!=allowed or self.aid not in {
+                    row["alliance_id"] for row in STORE.roster.alliances_for(self.guild,allowed)}:
                 raise RosterError("管理範圍已變更，請重新開啟 /gifts。")
             queue_text=f"{queued} 等待／{running} 處理中" if queued is not None else "資料不可用"
-            embed.description=f"成員 {result['total']} 人 · 待補州別 {result['missing']} 人\n自動兌換：{'已啟用' if result['auto'] else '已停用'} · 持久化佇列：{queue_text}"
+            embed.description=f"成員 {result['total']} 人 · 待補州別 {result['missing']} 人\n自動兌換：{'已啟用' if result['auto'] else '已停用'} · 任務：{queue_text}"
             view.button("新增共用碼","add",0,style=discord.ButtonStyle.success)
             view.button("聯盟總覽","server",0)
             view.button("兌換設定","settings",0)
@@ -141,8 +143,9 @@ class GiftSession:
             if page:
                 view.select(f"選擇禮品碼（{self.cpage+1}/{pages} 頁）",[discord.SelectOption(label=str(r["code"])[:100],value=str(r["code"])[:100],
                     description=f"{VALIDATION.get(r['validation'],'未知')} · {r['date'] or '日期未知'}"[:100],default=r["code"]==self.code) for r in page],"code",1)
-            view.button("上一頁","cprev",2,disabled=self.cpage==0)
-            view.button("下一頁","cnext",2,disabled=self.cpage+1>=pages)
+            if pages > 1:
+                view.button("上一頁","cprev",2,disabled=self.cpage==0)
+                view.button("下一頁","cnext",2,disabled=self.cpage+1>=pages)
             view.button("顯示所有碼" if self.code_filter=="validated" else "只看曾驗證碼","codefilter",2)
             if self.code:
                 counts=result["counts"]
@@ -167,7 +170,7 @@ class GiftSession:
                 retry=sum(counts.get(k,0) for k in RETRYABLE_STATUSES)
                 valid=result["validation"]=="validated"
                 view.button(f"首次兌換 ({no})","new",3,disabled=not valid or no==0,style=discord.ButtonStyle.primary)
-                view.button(f"暫時失敗重試 ({retry})","retry",3,disabled=not valid or retry==0,style=discord.ButtonStyle.primary)
+                view.button(f"重試 ({retry})","retry",3,disabled=not valid or retry==0,style=discord.ButtonStyle.primary)
                 view.button(f"待處理 ({result['total']-ok})","diagnostics",3,style=discord.ButtonStyle.primary if result['total']>ok else discord.ButtonStyle.secondary)
                 view.button("全部成員","details",3)
                 embed.set_footer(text=f"最後紀錄（台灣）：{local_time(result['last'])}｜目前名單統計，非即時遊戲狀態")
@@ -195,6 +198,16 @@ class GiftSession:
         await defer_private(interaction)
         read = OperationsHomeStore(STORE).unknown_details if self.scoped_unknown else STORE.overview
         result=await asyncio.to_thread(read,self.guild,aid,code,allowed)
+        # The dashboard groups in-flight and settled unknown claims together.
+        # Only settled claims for this exact alliance and state are reviewable.
+        settled = result if self.scoped_unknown else None
+        if settled is None and any(r["status"]=="OUTCOME_UNKNOWN" for r in result["details"]):
+            try:
+                settled = await asyncio.to_thread(OperationsHomeStore(STORE).unknown_details,
+                                                  self.guild,aid,code,allowed)
+            except sqlite3.Error:
+                # Older/partially unavailable claim journals are read-only.
+                settled = None
         if self.scope(interaction)!=allowed or (self.aid,self.code)!=(aid,code) or selection!=(self.filter,self.state_filter,self.reason_filter,self.detail_query,self.dpage,self.scoped_unknown):
             raise RosterError("管理範圍或篩選已變更，請重新整理。")
         # Recheck scope immediately before rendering, including changed roster
@@ -243,12 +256,20 @@ class GiftSession:
             view.select("依原因篩選",options,"detail_reason",1)
         view.button("搜尋成員","detail_search",2)
         view.button("篩選州別","state_filter",2)
-        view.button("清除篩選","detail_clear",2,disabled=not (self.state_filter is not None or (self.reason_filter and not self.scoped_unknown) or self.detail_query))
-        view.button("上一頁","dprev",3,disabled=self.dpage==0)
-        view.button("下一頁","dnext",3,disabled=self.dpage+1>=pages)
+        if self.state_filter is not None or (self.reason_filter and not self.scoped_unknown) or self.detail_query:
+            view.button("清除篩選","detail_clear",2)
+        if pages > 1:
+            view.button("上一頁","dprev",3,disabled=self.dpage==0)
+            view.button("下一頁","dnext",3,disabled=self.dpage+1>=pages)
         view.button("重新整理","detail_refresh",3)
-        if result.get("listed",True) and any(r["status"]=="OUTCOME_UNKNOWN" for r in details):
+        candidates = {(r["fid"],r["state"]) for r in page if r["status"]=="OUTCOME_UNKNOWN"}
+        if candidates and settled and settled["listed"]:
+            view.reviewable = frozenset(candidates.intersection(
+                (r["fid"],r["state"]) for r in settled["details"]))
+        if view.reviewable:
             view.button("人工核對結果","reconcile",4,disabled=not full_admin(interaction))
+        if candidates - view.reviewable and result.get("listed",True):
+            embed.add_field(name="核對限制",value="送出中、州別或聯盟不符、紀錄未確認時，無法解除保護。請勿重送。",inline=False)
         if not self.scoped_unknown:
             view.button("返回中心","home",4)
         return_button(self,view,4)
@@ -309,6 +330,7 @@ class GiftView(discord.ui.View):
     def __init__(self,session):
         super().__init__(timeout=600)
         self.session=session
+        self.reviewable = frozenset()
 
     def button(self,label,action,row,disabled=False,style=discord.ButtonStyle.secondary):
         item=discord.ui.Button(label=label,custom_id=PREFIX+action,row=row,disabled=disabled,style=style)
@@ -397,7 +419,9 @@ class GiftView(discord.ui.View):
             elif action=="reconcile":
                 if not full_admin(interaction):
                     raise RosterError("只有管理員可以核對送出結果。")
-                await interaction.response.send_modal(ReconcileModal(s))
+                if not self.reviewable:
+                    raise RosterError("此頁沒有可人工核對的紀錄，請重新整理。")
+                await interaction.response.send_modal(ReconcileModal(s,self.reviewable))
                 return
             elif action=="state_filter":
                 await interaction.response.send_modal(StateFilterModal(s))
@@ -592,12 +616,15 @@ class DetailSearchModal(discord.ui.Modal):
 
 
 class ReconcileModal(discord.ui.Modal):
-    def __init__(self,session):
+    def __init__(self,session,reviewable):
         super().__init__(title="人工核對兌換結果",custom_id=PREFIX+"reconcile:"+secrets.token_hex(8),timeout=300)
         self.session=session
         self.panel_version = panel_version(session)
         self.aid,self.code=session.aid,session.code
-        self.fid=discord.ui.TextInput(label="待確認成員 FID",placeholder="請對照遊戲本人帳號",max_length=24)
+        self.reviewable=reviewable
+        self.selection=(session.filter,session.state_filter,session.reason_filter,session.detail_query,
+                        session.dpage,session.scoped_unknown)
+        self.fid=discord.ui.TextInput(label="本頁待確認成員 FID",placeholder="請對照遊戲本人帳號",max_length=24)
         self.result=discord.ui.TextInput(label="已確認遊戲結果後，輸入確認已領或確認未領",placeholder="不確定時請取消，勿猜測。",max_length=10)
         self.add_item(self.fid)
         self.add_item(self.result)
@@ -615,11 +642,15 @@ class ReconcileModal(discord.ui.Modal):
             outcome=self.result.value.strip()
             if outcome not in {"確認已領","確認未領"}:
                 raise RosterError("請先在遊戲確認，再輸入完整確認文字。")
-            if s.scoped_unknown:
-                current=OperationsHomeStore(STORE).unknown_details(s.guild,self.aid,self.code,allowed)
-                visible=select_rows(current["details"],s.filter,s.state_filter,s.detail_query)
-                if not current["listed"] or fid not in {row["fid"] for row in visible}:
-                    raise RosterError("這個 FID 已不在目前可核對的範圍，請重新整理。")
+            if self.selection != (s.filter,s.state_filter,s.reason_filter,s.detail_query,s.dpage,s.scoped_unknown):
+                raise RosterError("篩選範圍已變更，請從最新面板重新操作。")
+            current=OperationsHomeStore(STORE).unknown_details(s.guild,self.aid,self.code,allowed)
+            visible=select_rows(current["details"],s.filter,s.state_filter,s.detail_query)
+            if not current["listed"] or not any(
+                    row["fid"] == fid and (fid,row["state"]) in self.reviewable
+                    and (s.reason_filter is None or reason_key(row)==s.reason_filter)
+                    for row in visible):
+                raise RosterError("這個 FID 已不在目前可核對的範圍，請重新整理。")
             reconcile_unknown(STORE,s.guild,self.aid,self.code,fid,interaction.user.id,outcome=="確認已領",allowed)
             await notice(interaction,"已保留人工核對紀錄。"+("已標記已領，不再送出。" if outcome=="確認已領" else "已解除保護，可由暫時失敗重試或下一次自動補兌換處理。此操作本身不送出請求。"))
         except (RosterError,sqlite3.Error) as exc:

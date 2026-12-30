@@ -39,8 +39,12 @@ def options(rows,key,selected,title,desc=None):
 class Session:
     def __init__(self,i,admin=False):
         self.guild=i.guild_id;self.owner=i.user.id;self.admin=admin
+        self.lang="zh"
         self.tab="review" if admin else "home";self.page=0;self.selected=None
         self.fid=None;self.aid=None;self.revision=0;self.lock=asyncio.Lock();self.history_filter="all"
+
+    def t(self, zh, en):
+        return en if self.lang == "en" else zh
 
     def scope(self,i):
         check_current(self)
@@ -56,54 +60,87 @@ class Session:
     def change(self,tab):
         self.tab=tab;self.page=0;self.selected=None
 
-    async def show(self,i,message=None):
+    async def show(self,i,message=None,*,confirm_reject=False):
+        t = self.t
         allowed=self.scope(i)
         await defer_private(i)
         self.revision+=1
         view=PortalView(self,self.revision)
-        embed=discord.Embed(title="玩家審核中心" if self.admin else "我的玩家中心",color=COLOR,
+        embed=discord.Embed(title=t("玩家審核中心","Identity reviews") if self.admin else "我的玩家中心",color=COLOR,
                             description=message or None)
         if self.admin:
             await asyncio.to_thread(STORE.assert_ready)
-            view.button("待審核","tab_review",0,style=discord.ButtonStyle.primary if self.tab=="review" else None)
-            view.button("已綁定","tab_links",0,style=discord.ButtonStyle.primary if self.tab=="links" else None)
-            view.button("審核紀錄","tab_audit",0,style=discord.ButtonStyle.primary if self.tab=="audit" else None)
+            for tab, zh, en in (("review","待審核","Pending"), ("links","已綁定","Linked"),
+                                ("audit","審核紀錄","History")):
+                view.button(t(zh,en), "tab_"+tab, 0, style=discord.ButtonStyle.primary if self.tab==tab else None)
+            fetch = {"review":STORE.review_rows, "links":STORE.admin_links, "audit":STORE.review_history}
+            rows=await asyncio.to_thread(fetch[self.tab], self.guild, allowed)
+            page,self.page,pages=page_slice(rows,self.page,5)
+            key = "fid" if self.tab=="links" else "id"
+            selected=next((r for r in page if r[key]==self.selected), None)
+            if selected is None:
+                self.selected=None
             if self.tab=="review":
-                rows=await asyncio.to_thread(STORE.review_rows,self.guild,allowed)
-                page,self.page,pages=page_slice(rows,self.page,5)
-                selected=next((r for r in page if r["id"]==self.selected),None)
-                if selected is None:self.selected=None
-                embed.add_field(name=f"待審核 · {len(rows)} 筆",value="\n".join(
-                    f"**{clean(r['nickname'],40)}** · {clean(r['alliance'],30)}\nFID `{r['fid']}` · #{r['kid']}" for r in page)[:1024] or "目前沒有申請。",inline=False)
-                if page:view.select("選擇要審核的申請",options(page,"id",self.selected,lambda r:r["nickname"],lambda r:f"{r['alliance']} · FID {r['fid']}"),"select",1)
                 if selected:
-                    embed.add_field(name="核實身分",value=f"Discord 帳號 ID：`{selected['discord_id']}`\nFID：`{selected['fid']}`｜#{selected['kid']}\n請以遊戲內資訊確認申請者本人、聯盟及州別。核准後才可查看紀錄；新 FID 會加入名單，之後依既有自動兌換設定處理。",inline=False)
-                view.button("核准申請","approve",2,disabled=selected is None,style=discord.ButtonStyle.success)
-                view.button("拒絕","reject",2,disabled=selected is None,style=discord.ButtonStyle.danger)
+                    embed.add_field(name=t("核實身分","Verify identity"),
+                        value=f"**{clean(selected['nickname'],40)}** · {clean(selected['alliance'],30)} · #{selected['kid']}\n"
+                              f"FID `{selected['fid']}`\n"+t("Discord 帳號 ID","Discord user ID")+f" `{selected['discord_id']}`",
+                        inline=False)
+                    if confirm_reject:
+                        view.reject_key=selected["id"]
+                        embed.add_field(name=t("確定拒絕這筆申請？","Reject this request?"),
+                            value=t("拒絕後，玩家需重新申請。現有名單與綁定不會變動。",
+                                    "The player will have to apply again. Existing links and rosters stay unchanged."),
+                            inline=False)
+                        view.button(t("取消拒絕","Keep pending"),"keep",2)
+                        view.button(t("確認拒絕","Confirm rejection"),"confirm_reject",2,style=discord.ButtonStyle.danger)
+                    else:
+                        embed.add_field(name=t("核准前請先確認","Before approving"),
+                            value=t("請在遊戲內核對本人、聯盟與州別。核准後可查看個人紀錄，新 FID 會加入名單並套用自動兌換設定。",
+                                    "Verify the player, alliance and state in game. Approval grants access to personal records. New FIDs join the roster under its redemption settings."),
+                            inline=False)
+                        view.button(t("核准申請","Approve"),"approve",2,style=discord.ButtonStyle.success)
+                        view.button(t("拒絕申請","Reject"),"reject",2)
+                else:
+                    if confirm_reject:
+                        embed.description=t("原申請已變更，未執行拒絕。請重新選擇。",
+                                            "Request changed. Nothing was rejected. Select again.")
+                    embed.add_field(name=t(f"待審核 · {len(rows)} 筆",f"Pending · {len(rows)}"),
+                        value="\n".join(f"**{clean(r['nickname'],40)}** · {clean(r['alliance'],30)}\nFID `{r['fid']}` · #{r['kid']}"
+                                        for r in page) or t("目前沒有申請。","No pending requests."),inline=False)
+                if page and not confirm_reject:
+                    view.select(t("選擇要審核的申請","Choose a request"),
+                        options(page,"id",self.selected,lambda r:r["nickname"],lambda r:f"{r['alliance']} · FID {r['fid']}"),"select",1)
             elif self.tab=="audit":
-                rows=await asyncio.to_thread(STORE.review_history,self.guild,allowed)
-                page,self.page,pages=page_slice(rows,self.page,5)
-                selected=next((r for r in page if r["id"]==self.selected),None)
-                if selected is None:self.selected=None
-                embed.add_field(name="最近審核紀錄（最多 50 筆）",value="\n".join(
-                    f"**{clean(r['nickname'],40)}** · {STATUS.get(r['status'],'待確認')}\nFID `{r['fid']}` · {clean(r['alliance'],30)}" for r in page)[:1024] or "尚無已處理申請。",inline=False)
-                if page:view.select("選擇審核紀錄",options(page,"id",self.selected,lambda r:r["nickname"],lambda r:STATUS.get(r["status"],"待確認")),"select",1)
+                def state(row):
+                    if self.lang == "en":
+                        return {"pending":"Pending","approved":"Approved","rejected":"Rejected",
+                                "cancelled":"Withdrawn","expired":"Expired"}.get(row["status"],"Unconfirmed")
+                    return STATUS.get(row["status"],"待確認")
+                embed.add_field(name=t("最近審核紀錄（最多 50 筆）","Recent reviews (up to 50)"),value="\n".join(
+                    f"**{clean(r['nickname'],40)}** · {state(r)}\nFID `{r['fid']}` · {clean(r['alliance'],30)}" for r in page)
+                    or t("尚無已處理申請。","No resolved requests."),inline=False)
+                if page:view.select(t("選擇審核紀錄","Choose a review"),options(page,"id",self.selected,lambda r:r["nickname"],state),"select",1)
                 if selected:
-                    reviewer=f"`{selected['reviewer']}`" if selected["reviewer"] else "無（本人撤回或逾期）"
-                    embed.add_field(name="審核詳情",value=f"FID `{selected['fid']}` · #{selected['kid']}\n申請者 `{selected['discord_id']}`｜審核者 {reviewer}\n申請 {stamp(selected['created'])}｜處理 {stamp(selected['resolved'])}（台灣時間）",inline=False)
+                    reviewer=f"`{selected['reviewer']}`" if selected["reviewer"] else t("無（本人撤回或逾期）","None (withdrawn or expired)")
+                    embed.add_field(name=t("審核詳情","Review details"),value=f"FID `{selected['fid']}` · #{selected['kid']}\n"+
+                        t(f"申請者 `{selected['discord_id']}`｜審核者 {reviewer}\n申請 {stamp(selected['created'])}｜處理 {stamp(selected['resolved'])}（台灣時間）",
+                          f"Applicant `{selected['discord_id']}` · Reviewer {reviewer}\nSubmitted {stamp(selected['created'])} · Resolved {stamp(selected['resolved'])} (Taipei)"),inline=False)
             else:
-                rows=await asyncio.to_thread(STORE.admin_links,self.guild,allowed)
-                page,self.page,pages=page_slice(rows,self.page,5)
-                selected=next((r for r in page if r["fid"]==self.selected),None)
-                if selected is None:self.selected=None
-                embed.add_field(name=f"有效綁定 · {len(rows)} 個角色",value="\n".join(
-                    f"**{clean(r['nickname'],40)}** · {clean(r['alliance'],30)}\nFID `{r['fid']}` · #{r['kid']}" for r in page)[:1024] or "尚無有效綁定。",inline=False)
-                if page:view.select("選擇角色",options(page,"fid",self.selected,lambda r:r["nickname"],lambda r:f"{r['alliance']} · FID {r['fid']}"),"select",1)
-                if selected:embed.add_field(name="目前選取",value=f"Discord 帳號 ID：`{selected['discord_id']}`\nFID：`{selected['fid']}`",inline=False)
-                view.button("解除綁定","admin_unlink",2,disabled=selected is None,style=discord.ButtonStyle.danger)
-            view.pages(self.page,pages,3)
-            if not return_button(self,view,4):view.button("成員中心","members",4)
-            embed.set_footer(text=f"第 {self.page+1}/{pages} 頁 · 只顯示有管理權限的聯盟")
+                embed.add_field(name=t(f"有效綁定 · {len(rows)} 個角色", f"Active links · {len(rows)}"),value="\n".join(
+                    f"**{clean(r['nickname'],40)}** · {clean(r['alliance'],30)}\nFID `{r['fid']}` · #{r['kid']}" for r in page)
+                    or t("尚無有效綁定。","No active links."),inline=False)
+                if page:view.select(t("選擇角色","Choose a character"),options(page,"fid",self.selected,lambda r:r["nickname"],lambda r:f"{r['alliance']} · FID {r['fid']}"),"select",1)
+                if selected:
+                    embed.add_field(name=t("目前選取","Selected"),value=t("Discord 帳號 ID","Discord user ID")+f" `{selected['discord_id']}`\nFID `{selected['fid']}`",inline=False)
+                    view.button(t("解除綁定","Unlink"),"admin_unlink",2,style=discord.ButtonStyle.danger)
+            if view.reject_key is None:
+                view.pages(self.page,pages,3)
+            if not return_button(self,view,4):view.button(t("成員中心","Members"),"members",4)
+            footer=t("只顯示有管理權限的聯盟","Managed alliances only")
+            if pages>1:
+                footer=f"{self.page+1}/{pages} · "+footer
+            embed.set_footer(text=footer)
         elif self.tab=="join":
             rows=await asyncio.to_thread(STORE.roster.alliances_for,self.guild)
             page,self.page,pages=page_slice(rows,self.page,25)
@@ -167,6 +204,7 @@ class Session:
 class PortalView(discord.ui.View):
     def __init__(self,session,revision):
         super().__init__(timeout=600);self.s=session;self.revision=revision
+        self.reject_key=None
     def button(self,text,action,row,disabled=False,style=None):
         b=discord.ui.Button(label=text,custom_id=PREFIX+action,row=row,disabled=disabled,style=style or discord.ButtonStyle.secondary)
         async def callback(i):await self.action(i,action)
@@ -176,9 +214,10 @@ class PortalView(discord.ui.View):
         async def callback(i):await self.action(i,action,m.values[0])
         m.callback=callback;self.add_item(m)
     def pages(self,page,pages,row):
-        self.button("上一頁","prev",row,disabled=page==0)
-        self.button("下一頁","next",row,disabled=page+1>=pages)
-        self.button("重新整理","refresh",row)
+        if pages > 1:
+            self.button(self.s.t("上一頁","Previous"),"prev",row,disabled=page==0)
+            self.button(self.s.t("下一頁","Next"),"next",row,disabled=page+1>=pages)
+        self.button(self.s.t("重新整理","Refresh"),"refresh",row)
     async def interaction_check(self,i):
         try:self.s.check(i,self.revision);return True
         except (RosterError,sqlite3.Error) as exc:
@@ -218,8 +257,18 @@ class PortalView(discord.ui.View):
                     s.page+=-1 if action=="prev" else 1;s.selected=None
                 elif action=="cancel" and not s.admin and s.tab=="requests":
                     await asyncio.to_thread(STORE.cancel,s.guild,s.owner,s.selected);s.selected=None;message="申請已撤回。"
-                elif action=="reject" and s.admin and s.tab=="review":
-                    await asyncio.to_thread(STORE.review,s.guild,s.selected,s.owner,allowed,approve=False);s.selected=None;message="已拒絕申請，既有名單不變。"
+                elif action=="reject" and s.admin and s.tab=="review" and s.selected is not None:
+                    await s.show(i,confirm_reject=True)
+                    return
+                elif action in {"confirm_reject","keep"} and s.admin and s.tab=="review":
+                    if self.reject_key is None or self.reject_key!=s.selected:
+                        raise RosterError(s.t("請先核對這筆申請。","Review this request first."))
+                    if action=="confirm_reject":
+                        await asyncio.to_thread(STORE.review,s.guild,self.reject_key,s.owner,allowed,approve=False)
+                        s.selected=None
+                        message=s.t("已拒絕申請，既有名單不變。","Request rejected. Roster unchanged.")
+                    else:
+                        message=s.t("已取消拒絕，未變更任何申請。","Cancelled. No requests changed.")
                 elif action!="refresh":raise RosterError("請重新開啟玩家中心。")
                 await s.show(i,message)
         except (RosterError,sqlite3.Error,ValueError) as exc:
@@ -230,7 +279,7 @@ class PortalView(discord.ui.View):
 
 class PortalModal(discord.ui.Modal):
     def __init__(self,s,revision,action,key):
-        title={"register":"申請綁定角色","approve":"確認本人身分","unlink":"解除我的角色綁定","admin_unlink":"解除玩家綁定"}[action]
+        title={"register":"申請綁定角色","approve":s.t("確認本人身分","Verify identity"),"unlink":"解除我的角色綁定","admin_unlink":s.t("解除玩家綁定","Unlink character")}[action]
         super().__init__(title=title,custom_id=PREFIX+"modal:"+secrets.token_hex(8),timeout=300)
         self.s=s;self.revision=revision;self.action=action;self.key=key
         if action=="register":
@@ -239,7 +288,7 @@ class PortalModal(discord.ui.Modal):
             self.state=discord.ui.TextInput(label="目前州別（例：4534）",max_length=10)
             for item in (self.fid,self.name,self.state):self.add_item(item)
         else:
-            self.confirm=discord.ui.TextInput(label="已核實本人身分，輸入 FID 確認" if action=="approve" else "輸入 FID 確認解除綁定",max_length=19)
+            self.confirm=discord.ui.TextInput(label=s.t("已核實本人身分，輸入 FID 確認","Identity verified — enter FID") if action=="approve" else s.t("輸入 FID 確認解除綁定","Enter FID to unlink"),max_length=19)
             self.add_item(self.confirm)
 
     async def on_submit(self,i):
@@ -260,11 +309,11 @@ class PortalModal(discord.ui.Modal):
                     if not r or self.confirm.value.strip()!=str(r["fid"]):raise RosterError("確認 FID 不符或申請已變更。")
                     if s.scope(i)!=allowed:raise RosterError("管理權限已變更。")
                     await asyncio.to_thread(STORE.review,s.guild,self.key,s.owner,allowed,approve=True,verified=True)
-                    s.selected=None;message="已核准，玩家現在可查看自己的禮品碼紀錄。"
+                    s.selected=None;message=s.t("已核准，玩家現在可查看自己的禮品碼紀錄。","Approved. The player can now view their history.")
                 else:
                     if self.confirm.value.strip()!=str(self.key):raise RosterError("確認 FID 不符。")
                     await asyncio.to_thread(STORE.unlink,s.guild,s.owner,self.key,admin=s.admin,allowed=allowed)
-                    s.selected=None;message="已解除綁定，名單與兌換歷史保留。"
+                    s.selected=None;message=s.t("已解除綁定，名單與兌換歷史保留。","Unlinked. Roster and history retained.")
                 await s.show(i,message)
         except (RosterError,sqlite3.Error,ValueError) as exc:
             await notice(i,str(exc) if isinstance(exc,RosterError) else "資料暫時無法寫入，請重新整理。")
