@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from utils.gift_dashboard import GiftDashboardStore, table_exists
-from utils.gift_redemption_v2 import normalize_state
+from utils.gift_redemption_v2 import SUCCESS_STATUSES, normalize_state
 from utils.member_management_v2 import RosterError
 from utils.ops_dashboard import OpsDashboardStore
 from utils.player_portal import PlayerStore
@@ -125,6 +125,36 @@ class OperationsHomeStore:
             )
             return [{"code": code, "date": date} for code, date in rows]
 
+    def _coverage(self, current, latest):
+        """Count distinct holders for the displayed codes in this roster only.
+
+        A successful FID stays redeemed after a transfer. A pending claim or
+        an unsuccessful attempt is never proof of receipt. Use one read
+        transaction and bounded groups across the same sources as the details.
+        """
+        counts = {item["code"]: 0 for item in latest}
+        if not counts or not current:
+            return counts
+        with closing(self.dashboard.connect()) as conn:
+            conn.execute("BEGIN")
+            tables = ["user_giftcodes"]
+            tables.extend(t for t in ("annaway_claims", "gift_redemption_attempts")
+                          if table_exists(conn, t))
+            for batch in _batches(current):
+                values = (*batch, *counts, *sorted(SUCCESS_STATUSES))
+                match = " AND ".join(f"{column} IN ({','.join('?' for _ in group)})"
+                                     for column, group in (("fid", batch), ("giftcode", counts),
+                                                           ("status", SUCCESS_STATUSES)))
+                # Only constant table names and placeholders are interpolated.
+                query = " UNION ".join(f"SELECT fid,giftcode FROM {table} WHERE {match}"
+                                       for table in tables)
+                seen = set()
+                for fid, code in conn.execute(query, values * len(tables)):
+                    if code in counts and fid in current and (fid, code) not in seen:
+                        counts[code] += 1
+                        seen.add((fid, code))
+        return counts
+
     def _queue(self, guild, scope, now):
         queue = self.ops.queue_snapshot(guild, scope, now=now)
         if not queue["available"]:
@@ -147,7 +177,7 @@ class OperationsHomeStore:
             "scope": scope, "members": len(current), "missing_rows": missing_rows,
             "missing": sum(row["count"] for row in missing_rows),
             "players": 0, "moves": 0, "waiting_moves": 0, "unknown": 0, "unknown_rows": [],
-            "queue": _empty_queue(), "latest": [], "now": now,
+            "queue": _empty_queue(), "latest": [], "coverage": None, "now": now,
         }
         if not scope:
             return data
@@ -179,6 +209,13 @@ class OperationsHomeStore:
             data["latest"] = self._latest()
         except sqlite3.Error:
             data["latest"] = None
+
+        if data["latest"]:
+            try:
+                data["coverage"] = self._coverage(current, data["latest"])
+            except sqlite3.Error:
+                # Keep the code picker available, never turn a failed read into zero.
+                pass
 
         # Check current guild ownership outside the roster read transaction.
         if {row["alliance_id"] for row in self.roster.alliances_for(guild, allowed)} != scope:

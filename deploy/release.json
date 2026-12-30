@@ -1,21 +1,21 @@
 {
   "schema": 1,
-  "sequence": 1,
-  "version": "20.1",
+  "sequence": 2,
+  "version": "20.2",
   "files": {
     "cogs/alliance.py": "e3a0808c24bc1816348c87ba4688985a15c54f03fbaf49c50b787eef1a6c5b9d",
-    "cogs/gift_hub.py": "cc224f96c5cbb6afcbcda3ea13f121ba7d3bb3bb1ffb705ba95caae7579e77f6",
-    "cogs/gift_operations.py": "fc54f90709bbc3e65ae8a55863c91ce251acc9e7c0b56a5879ed7be7e274390e",
+    "cogs/gift_hub.py": "158eac3d1f3907f581edf258792f3b7adeee7dbf7c4b0f8069631146f3221ea4",
+    "cogs/gift_operations.py": "39a89a51c57fe2187d80bfe9409d4c3e7b7343f1cd418d48208207239223ec30",
     "cogs/health_hub.py": "5a8c5028222157c001c9f81d9b1b943830e35dc543a9d963aa3d280dae537591",
     "cogs/member_history_hub.py": "8a339d4a1c8e1e532591bccb0d870ad963edf460b96d3c65dbb1a40c1c01f1f8",
-    "cogs/member_hub.py": "075dc0940351f622c44ea2acd022a860ee7dd8b929a6794922423ffa8f9253c4",
-    "cogs/operations_home.py": "14a2c7f360164e919ca09308b4850386c2be21a95ba9a6916d48125fdaa073d0",
-    "cogs/ops_hub.py": "e80a9ee82f90c7d3f9ba91a5f281156509fb52e22e23c11d0baf3e8a3fd4bd42",
-    "cogs/player_hub.py": "935326befdc157d18fefa92489af04b8fe04b99b1d326780b6464a4505662e0d",
-    "cogs/portfolio_hub.py": "b0fe83f0d3c1122bdcb3e332abbf5fa2ee902b62f46ead5ad160dd2fbce0d071",
+    "cogs/member_hub.py": "e8a37693233b8a66fff55baf3c593b0f860d15172d32901b9600f7426d569d38",
+    "cogs/operations_home.py": "1f4c831005f9f29442e89b9bec57af80bf2cc1f83efdf438af52cbf585594a2b",
+    "cogs/ops_hub.py": "861ca6c6a0951aa5cbf78ab1fe51aff91e8ecc033975cb5f2d0355cd547cffd8",
+    "cogs/player_hub.py": "c7d1f709b7eb6658851a8569fa6e530bd3185f950af038b3754b6fe0d655c60f",
+    "cogs/portfolio_hub.py": "3d6b5a8a364c3e499cd99e6d7dfd11c90b2a8c7e6a5114faa98c3363167e62d0",
     "cogs/system_monitor_hub.py": "70d5d21e4966cd0136e95faa04e843a53d7f6e364048965b585a7dc9dce3b750",
     "utils/discord_panel.py": "0536f5c2789f115b89399115036f6e7038bb392284cda47fac128ee8d89b629f",
-    "utils/operations_home.py": "5893ec03f06cab6a6f8f377cfb5fd89b3d42d6069a5d5fa110616c695f9ea7d2",
+    "utils/operations_home.py": "cab03e2c25687532c45ca501daa58988a44b6f16cc9e21272c191a409a74fd4e",
     "utils/panel_navigation.py": "d9435c20e152c813caf3d925f40fed05fbcd78d2740d13efb1c3c52944bf0f1c"
   }
 }

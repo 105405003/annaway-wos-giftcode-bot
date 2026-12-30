@@ -758,7 +758,9 @@ class GiftOperations(commands.Cog):
             # This checks the local command tree on this exact process. A
             # successful Discord sync still needs client-side verification.
             from .operations_home import open_operations_home, HOME_VERSION
-            if HOME_VERSION == "20.1" and callable(open_operations_home) and self.bot.tree.get_command("operations") is not None:
+            if HOME_VERSION == "20.2" and callable(open_operations_home) and self.bot.tree.get_command("operations") is not None:
+                self.logger.info("GiftOps: operations home v%s ready / PID %s", HOME_VERSION, os.getpid())
+                # Fixed readiness protocol expected by the installed VM guard.
                 self.logger.info("GiftOps: Phase 20.1 operations home ready / PID %s", os.getpid())
             else:
                 self.logger.error("GiftOps: operations home not registered in local command tree")

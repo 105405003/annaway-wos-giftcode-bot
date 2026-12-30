@@ -47,6 +47,7 @@ class ReleaseChecks(fixtures.MonitorFixture, unittest.IsolatedAsyncioTestCase):
         self.cog.logger.exception.assert_not_called()
         self.cog.bot.tree.get_command.assert_called_once_with("operations")
         self.cog.logger.info.assert_any_call("GiftOps: Phase 20.1 operations home ready / PID %s",os.getpid())
+        self.cog.logger.info.assert_any_call("GiftOps: operations home v%s ready / PID %s","20.2",os.getpid())
         calls=[a.args[0] for a in self.cog.logger.info.call_args_list]
         self.assertLess(calls.index("GiftOps: Phase 11 monitoring ready"),calls.index("GiftOps: Phase 20.1 operations home ready / PID %s"))
         self.cog.auto_retry_redemption_loop.start.assert_called_once()
@@ -69,11 +70,11 @@ class ReleaseChecks(fixtures.MonitorFixture, unittest.IsolatedAsyncioTestCase):
         rid=self.store.pending_requests(101,{1})[0]["id"]
         self.store.review_request(101,rid,actor=7,allowed={1})
         home=await self.open()
-        self.assertIn("v20.1",home["embed"].footer["text"])
+        self.assertIn("v20.2",home["embed"].footer["text"])
         self.assertIn("等待對方",str(home["embed"].fields))
         self.assertTrue(any("等待對方" in x.label for x in self.item(home,"task").options))
         en=await self.click(home,"language")
-        self.assertIn("v20.1",en["embed"].footer["text"])
+        self.assertIn("v20.2",en["embed"].footer["text"])
         self.assertIn("waiting on the other side",str(en["embed"].fields))
 
     async def test_another_reviewer_resolves_task_before_open(self):

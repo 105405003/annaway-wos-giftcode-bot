@@ -1,5 +1,6 @@
-"""Phase 16–18 bilingual private multi-code overview and review workbench."""
+"""Private multi-code workbench with scoped alliance filters and read-only triage."""
 import asyncio
+from collections import Counter
 import logging
 import secrets
 import sqlite3
@@ -10,7 +11,8 @@ from utils.discord_panel import defer_private
 from .member_hub import permission_scope,notice,clean,COLOR
 from .gift_hub import respond,GiftSession
 from utils.member_management_v2 import RosterError,page_slice,positive
-from utils.portfolio_dashboard import PortfolioStore, technical_actions, order_issues
+from utils.portfolio_dashboard import PortfolioStore, technical_actions, order_issues, PRIORITY
+from utils.operations_home import OperationsHomeStore
 from utils.system_monitor import runtime_state
 
 STORE=PortfolioStore()
@@ -37,6 +39,53 @@ ISSUES={
 SEVERITY={"critical":("優先安全檢查","Safety first"),"review":("建議核對","Needs review"),"routine":("一般待辦","Routine")}
 ISSUE_FILTERS={"all":("全部建議","All actions"),"critical":("優先安全檢查","Safety first"),"review":("建議核對","Needs review"),"routine":("一般待辦","Routine")}
 
+ALLIANCE_FILTERS = {
+    "all": ("全部聯盟", "All alliances"),
+    "unknown": ("結果不明", "Unknown outcomes"),
+    "incomplete": ("尚未領齊", "Not fully claimed"),
+    "complete": ("本頁已領齊", "Fully claimed on this page"),
+    "missing": ("待補州別", "Missing states"),
+    "empty": ("範圍內無成員", "No members in scope"),
+}
+
+
+def workbench_snapshot(guild, allowed, code_page, state):
+    data = STORE.collect(guild, allowed, code_page, state)
+    # The matrix counts NO_STATE once per unheld code, not once per member.
+    # A missing state can also be concealed by an existing success record.
+    # Do not divide by the page size. Read only scoped roster identifiers and
+    # states, and keep this separate from the pair counts used in progress().
+    missing = {}
+    if state is None and data["scope"]:
+        names, current, gaps = OperationsHomeStore(STORE.dashboard)._roster(guild, allowed)
+        sizes = Counter(aid for aid, _ in current.values())
+        if set(names) != data["scope"] or any(sizes[r["aid"]] != r["total"] for r in data["rows"]):
+            raise RosterError("聯盟名單已變更，請重新整理。")
+        missing = {row["aid"]:row["count"] for row in gaps}
+    data["missing_states"] = sum(missing.values())
+    issues = [r for r in data["issues"] if r["kind"] != "missing_state"]
+    for row in data["rows"]:
+        row["missing_people"] = missing.get(row["aid"], 0)
+        if row["missing_people"]:
+            issues.append(dict(kind="missing_state",priority=PRIORITY["missing_state"],
+                               count=row["missing_people"],aid=row["aid"],name=row["name"],
+                               code=None,reasons=()))
+    data["issues"] = issues
+    return data
+
+
+def alliance_groups(rows):
+    # Filters may overlap. Zero opportunities never count as fully claimed.
+    return {
+        "all": rows,
+        "unknown": [r for r in rows if r["unknown"]],
+        "incomplete": [r for r in rows if r["held"] < r["opportunities"]],
+        "complete": [r for r in rows if r["opportunities"] and r["held"] == r["opportunities"]],
+        "missing": [r for r in rows if r["missing_people"]],
+        "empty": [r for r in rows if not r["total"]],
+    }
+
+
 def bar(held,total):
     if not total:return "—"
     filled=min(10,max(0,int(10*held/total)))
@@ -55,6 +104,7 @@ class PortfolioSession:
     def __init__(self,cog,i):
         self.cog=cog;self.owner=i.user.id;self.guild=i.guild_id
         self.tab="codes";self.lang="zh";self.state=None
+        self.alliance_filter="all"
         self.code_page=0;self.page=0;self.filter="all";self.rev=0;self.lock=asyncio.Lock()
     def t(self,zh,en):return en if self.lang=="en" else zh
     def label(self,p):return self.t(*p)
@@ -66,58 +116,132 @@ class PortfolioSession:
         if rev!=self.rev:raise RosterError(self.t("畫面已更新，請使用最新畫面。","This view is stale. Use the latest view."))
         return scope
     def counts(self,r):
-        return self.t(f"無紀錄 {r['new']}｜暫時錯誤 {r['retry']}｜結果不明 {r['unknown']}｜待補州 {r['missing']}｜其他 {r['other']}",
-                      f"No record {r['new']} · Temporary {r['retry']} · Unknown {r['unknown']} · State missing {r['missing']} · Other {r['other']}")
+        # Lead with outcomes that should never be resent. Do not print rows of zeros.
+        labels = (
+            ("unknown", "結果不明", "Unknown"), ("missing", "缺州別", "State gaps"),
+            ("retry", "暫時錯誤", "Temporary"), ("new", "無紀錄", "No record"),
+            ("other", "其他", "Other"),
+        )
+        return " · ".join(f"{self.t(zh,en)} {r[key]}" for key,zh,en in labels if r[key])
+
+    def progress(self, row, total):
+        line = f"**{row['held']}/{total}** · {bar(row['held'], total)}"
+        detail = self.counts(row)
+        return line + ("\n" + detail if detail else "")
+
+    def issues(self, data):
+        return order_issues(data["issues"] + technical_actions(data, runtime_state(self.cog)))
+
+    async def redraw(self, interaction, **changes):
+        # A failed read/edit must leave the on-screen controls bound to the visible filters.
+        nav = getattr(self, "navigation", None)
+        old = {name: getattr(self,name) for name in {*changes, "page", "code_page"}}
+        for name,value in changes.items():
+            setattr(self,name,value)
+        if nav:
+            previous_lang = nav.root.lang
+            nav.root.lang = self.lang
+        try:
+            await self.show(interaction)
+        except BaseException:
+            for name,value in old.items():
+                setattr(self,name,value)
+            if nav:
+                nav.root.lang = previous_lang
+            raise
+
     def queue(self,q):
         c=q["counts"]
         if not q["available"]:return self.t("佇列資料不可用","Queue unavailable")
-        return self.t(f"等待 {c.get('queued',0)}｜執行 {c.get('running',0)}｜近24小時歷史待確認 {c.get('attention',0)}",
-                      f"Queued {c.get('queued',0)} · Running {c.get('running',0)} · Historical attention (24h) {c.get('attention',0)}")
-    async def show(self,i):
+        return self.t(f"等待 {c.get('queued',0)}｜執行 {c.get('running',0)}｜近 24 小時待確認 {c.get('attention',0)}",
+                      f"Queued {c.get('queued',0)} · Running {c.get('running',0)} · Review (24h) {c.get('attention',0)}")
+    async def show(self,i,*,message=None):
         allowed=self.scope(i);await defer_private(i)
-        data=await asyncio.to_thread(STORE.collect,self.guild,allowed,self.code_page,self.state)
+        data=await asyncio.to_thread(workbench_snapshot,self.guild,allowed,self.code_page,self.state)
         if self.scope(i)!=allowed:raise RosterError(self.t("管理範圍已變更，請重新開啟。","Permissions changed. Reopen the dashboard."))
-        self.code_page=data["code_page"];self.rev+=1
-        v=PortfolioView(self,self.rev)
+        self.code_page=data["code_page"]
+        v=PortfolioView(self,self.rev+1)
         routed = getattr(self, "navigation", None) is not None
         title=self.t("跨聯盟營運工作台","Alliance operations")
         scope=self.t("全部州別","All states") if self.state is None else f"#{self.state}"
         embed=discord.Embed(title=title,description=f"{self.label(TABS[self.tab])} · {scope}",color=COLOR)
+        if message:
+            embed.description = message + "\n" + embed.description
         if not data["scope"]:
             embed.add_field(name=self.t("沒有可管理聯盟","No manageable alliances"),value=self.t("僅顯示你目前有權限的聯盟。","Only alliances you can currently manage are shown."),inline=False)
             self.page=0;pages=1
         else:
             n=len(data["codes"]);valid=data["catalogue"]["validated"];tot=data["totals"];opp=data["opportunities"]
+            total_issues = self.issues(data)
+            critical = sum(ISSUES[row["kind"]][4] == "critical" for row in total_issues)
+            if self.state is not None and not data["members"]:
+                embed.description += self.t("\n查無此州成員，可清除州別查看全部。", "\nNo members in this state. Clear the state filter to see all.")
             if self.tab=="codes":
+                if critical:
+                    embed.description += self.t(
+                        f"\n**優先核對 {critical} 組** · 點「優先核對」查看原因",
+                        f"\n**{critical} safety alerts** · Open Safety first to review")
+                    v.button(self.t(f"優先核對 · {critical}", f"Safety first · {critical}"), "urgent", 2,
+                             style=discord.ButtonStyle.primary)
                 embed.add_field(name=self.t("已領紀錄／本頁成員碼組合","Held / member-code pairs"),
                     value=f"**{tot['held']}/{opp}** · {bar(tot['held'],opp)}\n"+self.t(f"{data['members']} 人 · {n} 碼 · {len(data['rows'])} 個聯盟（空／無符合州別 {data['empty']}）",
                     f"{data['members']} members · {n} codes · {len(data['rows'])} alliances ({data['empty']} empty in scope)"),inline=False)
                 embed.add_field(name=self.t("共用碼庫","Shared catalogue"),value=self.t(f"曾驗證 {valid}｜待驗證 {data['catalogue']['pending']}｜無效 {data['catalogue']['invalid']}",
                     f"Previously validated {valid} · Pending {data['catalogue']['pending']} · Invalid {data['catalogue']['invalid']}"),inline=False)
-                for r in data["codes"]:
-                    embed.add_field(name=shorten(r["code"],70),value=f"**{r['held']}/{r['total']}** · {bar(r['held'],r['total'])}\n{self.counts(r)}",inline=False)
-                if not n:embed.add_field(name=self.t("尚無曾驗證有效碼","No validated codes"),value=self.t("本頁不把待驗證或無效碼算入成員碼組合。","Pending and invalid codes are excluded."),inline=False)
-                v.select(self.t("查看單碼全聯盟進度","Open one code across alliances"),[(shorten(r["code"],70),r["code"]) for r in data["codes"]],"code",1)
+                code_options = []
+                for number, r in enumerate(data["codes"], 1):
+                    label = f"{number}. {review_code(r['code'])}"
+                    gap = r["total"] - r["held"]
+                    detail = self.t(f"已領 {r['held']}/{r['total']} · 尚待確認 {gap}",
+                                    f"Held {r['held']}/{r['total']} · Unconfirmed {gap}")
+                    if not r["total"]:
+                        detail = self.t("目前範圍無成員","No members in scope")
+                    elif r["unknown"]:
+                        detail += self.t(f" · 結果不明 {r['unknown']}", f" · Unknown {r['unknown']}")
+                    code_options.append((label, r["code"], detail))
+                    embed.add_field(name=label, value=self.progress(r,r["total"]) if r["total"] else detail, inline=False)
+                if not n:
+                    embed.add_field(name=self.t("尚無曾驗證有效碼","No validated codes"),
+                        value=self.t("待驗證或無效的碼不列入統計。","Pending and invalid codes are excluded."), inline=False)
+                v.select(self.t("查看單碼全聯盟進度","Open one code across alliances"),code_options,"code",1)
                 self.page=0;pages=1
             elif self.tab=="alliances":
-                embed.add_field(name=self.t("聯盟現況","Alliance status"),
-                    value=self.t(f"成員 {data['members']}｜自動啟用 {data['auto']}/{len(data['rows'])}｜待補州 {data['missing_states']}\n本頁 {n} 個曾驗證碼；工作佇列為所有碼、整個聯盟。",
+                embed.add_field(name=self.t("可管理聯盟總計","All managed alliances"),
+                    value=self.t(f"成員 {data['members']}｜自動啟用 {data['auto']}/{len(data['rows'])}｜待補州 {data['missing_states']} 人\n進度以本頁 {n} 碼計算，任務涵蓋所有碼與州別。",
                     f"Members {data['members']} · Auto on {data['auto']}/{len(data['rows'])} · Missing state {data['missing_states']}\n{n} validated codes on this page; jobs cover all codes and all states in the alliance."),inline=False)
                 rows=sorted(data["rows"],key=lambda r:(not bool(r["unknown"]),r["total"]==0,not (r["held"]<r["opportunities"]),r["auto"],str(r["name"] or "").casefold(),r["aid"]))
-                selected,self.page,pages=page_slice(rows,self.page,5)
-                for r in selected:
-                    name=shorten(r["name"],55)
-                    value=self.t(f"{r['total']} 人｜自動 {'開' if r['auto'] else '關'}｜待補州 {r['missing']}",
-                                 f"{r['total']} members · Auto {'on' if r['auto'] else 'off'} · Missing state {r['missing']}")
-                    if r["opportunities"]:value+=f"\n**{r['held']}/{r['opportunities']}** · {bar(r['held'],r['opportunities'])}\n{self.counts(r)}"
+                groups = alliance_groups(rows)
+                subset = groups[self.alliance_filter]
+                selected,self.page,pages=page_slice(subset,self.page,5)
+                embed.description += f" · {self.label(ALLIANCE_FILTERS[self.alliance_filter])} {len(subset)}/{len(rows)}"
+                options = []
+                for number,r in enumerate(selected, 1):
+                    name = f"{number}. {shorten(r['name'],40)}"
+                    value=self.t(f"{r['total']} 人｜自動 {'開' if r['auto'] else '關'}",
+                                 f"{r['total']} members · Auto {'on' if r['auto'] else 'off'}")
+                    if r["missing_people"]:
+                        value += self.t(f" · 待補州別 {r['missing_people']} 人", f" · Missing state {r['missing_people']} members")
+                    if r["opportunities"]:
+                        value += "\n" + self.progress(r, r["opportunities"])
                     elif r["total"]==0:value+="\n"+self.t("目前範圍無成員","No members in scope")
                     else:value+="\n"+self.t("尚無曾驗證碼","No validated codes")
                     if r["queued"] is not None and (r["queued"] or r["running"]):
                         value+="\n"+self.t(f"等待 {r['queued']} · 執行 {r['running']}",f"Queued {r['queued']} · Running {r['running']}")
                     embed.add_field(name=name,value=value,inline=False)
-                v.select(self.t("前往聯盟禮品碼中心","Open alliance gift center"),[(shorten(r["name"],60),r["aid"]) for r in selected],"alliance",1)
+                    detail = self.t(f"聯盟 #{r['aid']} · {r['total']} 人", f"Alliance #{r['aid']} · {r['total']} members")
+                    if self.state is not None:
+                        detail += self.t(" · 開啟後顯示全部州別"," · Opens all states")
+                    options.append((name,r["aid"],detail))
+                if not selected:
+                    embed.add_field(name=self.t("沒有符合的聯盟","No matching alliances"),
+                        value=self.t("請改選「全部聯盟」，或調整州別與碼庫頁面。",
+                                     "Choose All alliances, adjust the state or switch code pages."), inline=False)
+                v.select(self.t("前往聯盟禮品碼中心","Open alliance gift center"),options,"alliance",1)
+                v.select(self.t("篩選聯盟","Filter alliances"),
+                         [(f"{self.label(label)} · {len(groups[k])}", k)
+                          for k,label in ALLIANCE_FILTERS.items()],"group",2)
             else:
-                total_issues=order_issues(data["issues"]+technical_actions(data,runtime_state(self.cog)))
+                embed.description += " · " + self.label(ISSUE_FILTERS[self.filter])
                 filtered=[r for r in total_issues if self.filter=="all" or ISSUES[r["kind"]][4]==self.filter]
                 selected,self.page,pages=page_slice(filtered,self.page,5)
                 sc={k:sum(ISSUES[x["kind"]][4]==k for x in total_issues) for k in SEVERITY}
@@ -140,26 +264,31 @@ class PortfolioSession:
                     issue_options.append((label,r,detail if r["code"] is not None else f"{r['count']} {unit}"))
                 if not selected:embed.add_field(name=self.t("沒有符合本篩選的建議","No actions in this filter"),value=self.t("這不代表即時 API 正常，也不是全碼庫驗收。","This is not a live API test or full-catalogue verification."),inline=False)
                 v.select(self.t("依編號開啟檢查頁","Open review by number"),issue_options,"issue",1)
-                v.select(self.t("篩選建議類型","Filter actions"),[(self.label(z),k) for k,z in ISSUE_FILTERS.items()],"filter",2)
-            embed.add_field(name=self.t("全部碼｜目前聯盟工作","All codes · scoped alliance jobs"),value=self.queue(data["queue"]),inline=False)
+                v.select(self.t("篩選建議類型","Filter actions"),[(f"{self.label(z)} · {sc.get(k,len(total_issues))}",k) for k,z in ISSUE_FILTERS.items()],"filter",2)
+            embed.add_field(name=self.t("任務佇列 · 不限碼與州別","Jobs · All codes and states"),value=self.queue(data["queue"]),inline=False)
             embed.set_footer(text=self.t(f"禮品碼 {self.code_page+1}/{data['code_pages']} 頁 · 清單 {self.page+1}/{pages} 頁｜僅本機紀錄；曾驗證 ≠ 仍有效",
                                         f"Codes {self.code_page+1}/{data['code_pages']} · List {self.page+1}/{pages} · Local records only; validated ≠ still valid"))
-            if data["code_pages"] > 1 or not routed:
+            if data["code_pages"] > 1:
                 v.button(self.t("碼庫◀","Codes ◀"),"cprev",3,disabled=self.code_page==0)
                 v.button(self.t("碼庫▶","Codes ▶"),"cnext",3,disabled=self.code_page+1>=data["code_pages"])
-            if pages > 1 or not routed:
+            if pages > 1:
                 v.button(self.t("清單◀","List ◀"),"prev",3,disabled=self.page==0)
                 v.button(self.t("清單▶","List ▶"),"next",3,disabled=self.page+1>=pages)
-        for k,label in TABS.items():v.button(self.label(label),k,0,style=discord.ButtonStyle.primary if self.tab==k else discord.ButtonStyle.secondary)
+        if data["scope"]:
+            for k,label in TABS.items():
+                v.button(self.label(label),k,0,style=discord.ButtonStyle.primary if self.tab==k else discord.ButtonStyle.secondary)
         v.button("EN" if self.lang=="zh" else "中文","language",3 if routed else 0)
         return_button(self,v,0)
-        v.button(self.t("州別篩選","State filter") if self.state is None else f"#{self.state}","state",4)
-        if self.state is not None or not routed:
-            v.button(self.t("清除州別","Clear state"),"clear",4,disabled=self.state is None)
+        if data["scope"]:
+            v.button(self.t("州別篩選","State filter") if self.state is None else f"#{self.state}","state",4)
+            if self.state is not None:
+                v.button(self.t("清除州別","Clear state"),"clear",4)
         v.button(self.t("重新整理","Refresh"),"refresh",4)
-        v.button(self.t("單碼總覽","Single-code"),"back",4)
-        v.button(self.t("系統監控","Monitor"),"monitor",4)
+        if data["scope"]:
+            v.button(self.t("單碼總覽","Single-code"),"back",4)
+            v.button(self.t("系統監控","Monitor"),"monitor",4)
         await respond(i,embed,v,private=True)
+        self.rev = v.rev
 
 class PortfolioView(discord.ui.View):
     def __init__(self,s,rev):
@@ -174,7 +303,7 @@ class PortfolioView(discord.ui.View):
         for n,(label,value,*description) in enumerate(options):
             token=f"{action}:{n}";self.values[token]=value
             choices.append(discord.SelectOption(label=str(label)[:100],value=token,
-                default=(action=="filter" and value==self.s.filter),description=str(description[0])[:100] if description else None))
+                default=(action=="filter" and value==self.s.filter or action=="group" and value==self.s.alliance_filter),description=str(description[0])[:100] if description else None))
         m=discord.ui.Select(placeholder=placeholder,options=choices,row=row,custom_id=PREFIX+action)
         async def callback(i):await self.action(i,action,m.values[0])
         m.callback=callback;self.add_item(m)
@@ -187,29 +316,39 @@ class PortfolioView(discord.ui.View):
     async def action(self,i,action,token=None):
         s=self.s
         try:
+            if s.lock.locked():
+                raise RosterError(s.t("正在更新，請稍候。","Updating. Please wait."))
             async with s.lock:
                 allowed=s.check(i,self.rev)
                 if action=="state":
                     await i.response.send_modal(StateModal(s,self.rev));return
-                if action in {"code","alliance","issue","filter"}:
+                if action in {"code","alliance","issue","filter","group"}:
                     if token not in self.values or not token.startswith(action+":"):raise RosterError(s.t("請使用最新選單。","Use the latest menu."))
                     value=self.values[token]
                 await defer_private(i)
                 if action=="resume":
                     await resume(s,i);s.rev+=1;return
-                if action in TABS:s.tab=action;s.page=0
-                elif action=="language":
-                    s.lang="en" if s.lang=="zh" else "zh"
-                    if getattr(s,"navigation",None):s.navigation.root.lang=s.lang
-                elif action=="filter":s.filter=value;s.page=0
-                elif action=="clear":s.state=None;s.page=0
-                elif action in {"cprev","cnext"}:s.code_page+=-1 if action=="cprev" else 1;s.page=0
-                elif action in {"prev","next"}:s.page+=-1 if action=="prev" else 1
+                if action in TABS:
+                    return await s.redraw(i,tab=action,page=0)
+                if action=="language":
+                    return await s.redraw(i,lang="en" if s.lang=="zh" else "zh")
+                if action=="filter":
+                    return await s.redraw(i,filter=value,page=0)
+                if action=="group":
+                    return await s.redraw(i,alliance_filter=value,page=0)
+                if action=="urgent":
+                    return await s.redraw(i,tab="review",filter="critical",page=0)
+                if action=="clear":
+                    return await s.redraw(i,state=None,page=0)
+                if action in {"cprev","cnext"}:
+                    return await s.redraw(i,code_page=s.code_page+(-1 if action=="cprev" else 1),page=0)
+                if action in {"prev","next"}:
+                    return await s.redraw(i,page=s.page+(-1 if action=="prev" else 1))
                 elif action in {"back","code"}:
                     if action=="code":
                         alliances=await asyncio.to_thread(STORE.dashboard.roster.alliances_for,s.guild,allowed)
-                        if not alliances or value not in {r["code"] for r in await asyncio.to_thread(STORE.dashboard.codes)}:
-                            raise RosterError(s.t("禮品碼已不存在，請重新整理。","Code is no longer available. Refresh."))
+                        if not alliances or value not in {r["code"] for r in await asyncio.to_thread(STORE.dashboard.codes) if r["validation"]=="validated"}:
+                            raise RosterError(s.t("禮品碼已不存在或驗證狀態已變更，請重新整理。","Code removed or validation changed. Refresh."))
                         if s.scope(i)!=allowed:raise RosterError(s.t("權限已變更。","Permission changed."))
                     from .ops_hub import OpsSession
                     ns=OpsSession(s.cog,i,value if action=="code" else None);ns.state=s.state
@@ -223,6 +362,12 @@ class PortfolioView(discord.ui.View):
                     await visit(s,ns,i,("工作台","workbench"),status=s.t("已切換為聯盟全部州別；兌換以確認頁範圍為準。","Alliance view includes all states; confirm the redemption scope before submitting.") if s.state is not None else None)
                     s.rev+=1;return
                 elif action=="issue":
+                    fresh = await asyncio.to_thread(workbench_snapshot,s.guild,allowed,s.code_page,s.state)
+                    if s.scope(i) != allowed:
+                        raise RosterError(s.t("權限已變更。","Permission changed."))
+                    if value not in s.issues(fresh):
+                        return await s.show(i,message=s.t("建議已變更，請依新清單重新選擇。",
+                                                          "Recommendations changed. Choose from the updated list."))
                     await self.open_issue(i,value,allowed);s.rev+=1;return
                 elif action!="refresh":raise RosterError(s.t("未知操作。","Unknown action."))
                 await s.show(i)
@@ -262,10 +407,17 @@ class StateModal(discord.ui.Modal):
     async def on_submit(self,i):
         s=self.s
         try:
+            if s.lock.locked():
+                return await notice(i,s.t("正在更新，請稍候。","Updating. Please wait."))
             async with s.lock:
-                s.check(i,self.rev);raw=self.state.value.strip().removeprefix("#")
-                s.state=positive(raw,"州別") if raw else None;s.page=0;await s.show(i)
-        except (RosterError,sqlite3.Error,ValueError):await notice(i,s.t("州別無效或畫面已更新。","Invalid state or stale view."))
+                s.check(i,self.rev)
+                raw = self.state.value.strip()
+                state = positive(raw.removeprefix("#"),"州別") if raw else None
+                await s.redraw(i,state=state,page=0)
+        except sqlite3.Error:
+            await notice(i,s.t("資料暫時不可用，請稍後再試。","Data unavailable. Try again later."))
+        except (RosterError,ValueError):
+            await notice(i,s.t("州別無效或畫面已更新。","Invalid state or stale view."))
 
 async def open_portfolio_hub(cog,i):
     try:await PortfolioSession(cog,i).show(i)
