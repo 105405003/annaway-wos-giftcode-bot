@@ -7,6 +7,7 @@ from datetime import datetime
 from i18n_manager import i18n, _
 from permission_manager import permission_manager, PermissionLevel
 from utils.member_management_v2 import positive, RosterError
+from utils.discord_panel import render_private, defer_private
 from utils.permissions import (
     requires_annaway_role,
     requires_annaway_role_button,
@@ -159,8 +160,8 @@ class Alliance(commands.Cog):
         """Slash command entry point for settings"""
         await self._show_settings_menu(interaction, from_button=False)
     
-    async def _show_settings_menu(self, interaction: discord.Interaction, from_button: bool = False):
-        """Internal method to show settings menu - handles both slash command and button interactions"""
+    async def _show_settings_menu(self, interaction: discord.Interaction, from_button: bool = False) -> bool:
+        """Return True only after the settings panel has been displayed."""
         try:
             # 機器人不需要 manage_guild 權限，只需要基本的發送訊息權限
             # 權限控制已透過 Annaway_Admin/Manager 角色實現
@@ -188,18 +189,19 @@ class Alliance(commands.Cog):
             
             # 檢查用戶是否有 settings_access 權限
             if not permission_manager.has_permission(member, "settings_access"):
-                await interaction.response.send_message(
-                    f"{_('no_permission_command', 'ERRORS')}\n"
-                    f"{_('your_permission_level', 'LABEL').format(level=level_name)}\n"
-                    f"{_('available_commands', 'LABEL')}",
-                    ephemeral=True
-                )
-                return
+                message = ("你沒有開啟設定的權限。請聯絡伺服器管理員確認身分組。\n"
+                           "玩家登記與查詢請使用 /player。")
+                if interaction.response.is_done():
+                    await interaction.followup.send(message,ephemeral=True)
+                else:
+                    await interaction.response.send_message(message,ephemeral=True)
+                return False
 
             embed = discord.Embed(
                 title="Annaway｜" + _("settings_menu", "SETTINGS"),
                 description=f"{_('your_permission_level', 'LABEL').format(level=level_name)}\n"
-                            "快速入口：/members · /gifts · /health",
+                            "查看待辦與跨聯盟進度，請選「營運首頁」或使用 /operations。\n"
+                            "玩家登記與查詢請使用 /player。",
                 color=0x416C87
             )
 
@@ -227,7 +229,7 @@ class Alliance(commands.Cog):
             
             if permission_manager.has_permission(member, "gift_code_management"):
                 buttons_to_add.append({
-                    "label": _("gift_code_operations", "BUTTON"),
+                    "label": "禮品碼中心",
                     "emoji": "🎁",
                     "style": discord.ButtonStyle.primary,
                     "custom_id": "gift_code_operations"
@@ -238,6 +240,12 @@ class Alliance(commands.Cog):
                     "label":"系統健康", "emoji":"🩺",
                     "style":discord.ButtonStyle.secondary,"custom_id":"system_health"
                 })
+
+            if permission_manager.has_permission(member, "gift_code_management"):
+                buttons_to_add.extend([
+                    {"label":"營運首頁", "emoji":"📊", "style":discord.ButtonStyle.primary,"custom_id":"annaway_portfolio_entry"},
+                    {"label":"系統監控", "emoji":"🖥️", "style":discord.ButtonStyle.secondary,"custom_id":"annaway_monitor_entry"},
+                ])
 
             # 聯盟歷史對所有管理員開放
             buttons_to_add.append({
@@ -265,7 +273,7 @@ class Alliance(commands.Cog):
                 })
             
             # Two buttons per row for easier mobile tapping.
-            buttons_to_add.sort(key=lambda b: {"member_operations":0,"gift_code_operations":1,"system_health":2,"alliance_operations":3,"alliance_history":4,"other_features":5,"permission_management":6}.get(b["custom_id"], 9))
+            buttons_to_add.sort(key=lambda b: {"member_operations":1,"gift_code_operations":2,"annaway_portfolio_entry":0,"annaway_monitor_entry":3,"system_health":4,"alliance_operations":5,"alliance_history":6,"other_features":7,"permission_management":8}.get(b["custom_id"], 9))
             for idx, btn_data in enumerate(buttons_to_add):
                 row = idx // 2
                 view.add_item(discord.ui.Button(
@@ -286,35 +294,8 @@ class Alliance(commands.Cog):
                 if isinstance(child, discord.ui.Button):
                     print(f"[DEBUG] 組件 {idx}: label='{child.label}', custom_id='{child.custom_id}', row={child.row}")
 
-            # 使用 try-except 來處理所有可能的響應方式
-            try:
-                if from_button:
-                    # 來自按鈕 - 優先嘗試 edit_message
-                    print(f"[DEBUG] 嘗試 edit_message...")
-                    await interaction.response.edit_message(embed=embed, view=view)
-                    print(f"[DEBUG] edit_message 成功")
-                else:
-                    # 來自 slash command - 使用 send_message
-                    print(f"[DEBUG] 嘗試 send_message...")
-                    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-                    print(f"[DEBUG] send_message 成功")
-            except (discord.errors.InteractionResponded, discord.errors.HTTPException) as e:
-                print(f"[DEBUG] 第一次嘗試失敗: {e}")
-                # 如果響應失敗，嘗試使用 edit_original_response
-                try:
-                    print(f"[DEBUG] 嘗試 edit_original_response...")
-                    await interaction.edit_original_response(embed=embed, view=view)
-                    print(f"[DEBUG] edit_original_response 成功")
-                except Exception as e2:
-                    print(f"[DEBUG] edit_original_response 失敗: {e2}")
-                    # 如果還是失敗，使用 followup
-                    try:
-                        print(f"[DEBUG] 嘗試 followup.send...")
-                        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-                        print(f"[DEBUG] followup.send 成功")
-                    except Exception as e3:
-                        print(f"[DEBUG] followup.send 失敗: {e3}")
-                        pass  # 實在沒辦法了，放棄
+            await render_private(interaction,embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
+            return True
 
         except Exception as e:
             # 只記錄非預期的錯誤
@@ -323,7 +304,7 @@ class Alliance(commands.Cog):
                 print(f"Settings command error: {e}")
                 traceback.print_exc()
             # 嘗試發送錯誤訊息
-            error_message = "An error occurred while processing your request."
+            error_message = "設定暫時無法開啟，請稍後再試。"
             try:
                 if not interaction.response.is_done():
                     await interaction.response.send_message(error_message, ephemeral=True)
@@ -331,6 +312,7 @@ class Alliance(commands.Cog):
                     await interaction.followup.send(error_message, ephemeral=True)
             except:
                 pass  # 靜默失敗
+            return False
 
     # GiftOperations owns both local and global intake. One Discord message
     # must not be queued twice when a channel is configured for both purposes.
@@ -340,7 +322,8 @@ class Alliance(commands.Cog):
         if interaction.type == discord.InteractionType.component:
             custom_id = interaction.data.get("custom_id")
             # New roster components own their responses; do not pre-defer them.
-            if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:","annaway_setup:")):
+            if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:","annaway_setup:",
+                                               "annaway_home:","annaway_portfolio:","annaway_player:","annaway_history:")):
                 return
             
             # 計算 is_global_admin（僅用於按鈕 disabled 狀態）
@@ -363,6 +346,8 @@ class Alliance(commands.Cog):
                 "bot_operations",
                 "gift_code_operations",
                 "system_health",
+                "annaway_portfolio_entry",
+                "annaway_monitor_entry",
                 "alliance_history",
                 "other_features",
                 "check_alliance",
@@ -386,7 +371,10 @@ class Alliance(commands.Cog):
             
             # Defer immediately after permission check to prevent timeout (except for modals)
             if custom_id not in modal_ids and not interaction.response.is_done():
-                await interaction.response.defer(ephemeral=True)
+                if custom_id in {"check_alliance","member_operations","gift_code_operations","system_health","main_menu","annaway_portfolio_entry","annaway_monitor_entry"}:
+                    await defer_private(interaction)
+                else:
+                    await interaction.response.defer(ephemeral=True)
             
             try:
                 if custom_id == "alliance_operations":
@@ -471,6 +459,17 @@ class Alliance(commands.Cog):
                         await interaction.followup.send("禮品碼模組未載入，請檢查服務啟動狀態。",ephemeral=True)
                     else:
                         await open_health_hub(cog,interaction)
+
+                elif custom_id in {"annaway_portfolio_entry","annaway_monitor_entry"}:
+                    cog=self.bot.get_cog("GiftOperations")
+                    if cog is None:
+                        await interaction.followup.send("禮品碼模組未載入，請檢查服務啟動狀態。",ephemeral=True)
+                    elif custom_id=="annaway_portfolio_entry":
+                        from .operations_home import open_operations_home
+                        await open_operations_home(cog,interaction)
+                    else:
+                        from .system_monitor_hub import open_monitor_hub
+                        await open_monitor_hub(cog,interaction)
 
                 elif custom_id == "gift_code_operations":
                     try:

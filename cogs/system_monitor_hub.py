@@ -3,8 +3,9 @@ import asyncio
 import logging
 import sqlite3
 from datetime import datetime,timezone
-from zoneinfo import ZoneInfo
 import discord
+from utils.panel_navigation import check_current, return_button, resume, check_version
+from utils.discord_panel import TZ, defer_private
 from .member_hub import permission_scope, notice, clean, COLOR
 from .gift_hub import respond, full_admin
 from utils.system_monitor import MonitorStore, runtime_state, issues, issue_records
@@ -15,7 +16,6 @@ from utils.member_management_v2 import RosterError, page_slice
 
 PREFIX="annaway_gifts:monitor:"
 STORE=MonitorStore()
-TZ=ZoneInfo("Asia/Taipei")
 log=logging.getLogger(__name__)
 TABS={"summary":"總覽","schedule":"排程紀錄","sources":"收碼來源","alerts":"異常通知"}
 STATUS={"running":"運作中","stopped":"已停止","failed":"失敗","unavailable":"無法確認",
@@ -60,15 +60,12 @@ class MonitorSession:
         self.tab="summary"; self.page=0; self.lock=asyncio.Lock()
 
     def scope(self,interaction):
+        check_current(self)
         return permission_scope(interaction,self.owner,self.guild)
 
     async def show(self,interaction,status=None):
         allowed=self.scope(interaction)
-        if not interaction.response.is_done() and hasattr(interaction.response,"defer"):
-            if getattr(getattr(getattr(interaction,"message",None),"flags",None),"ephemeral",False):
-                await interaction.response.defer()
-            else:
-                await interaction.response.defer(ephemeral=True,thinking=True)
+        await defer_private(interaction)
         data=await asyncio.to_thread(STORE.snapshot,self.guild,allowed)
         if self.scope(interaction)!=allowed:
             raise RosterError("管理範圍已變更。")
@@ -150,7 +147,7 @@ class MonitorSession:
         for k,label in TABS.items():
             view.button(label,k,0,style=discord.ButtonStyle.primary if k==self.tab else discord.ButtonStyle.secondary)
         view.button("重新整理","refresh",1)
-        view.button("返回總覽","back",1)
+        if not return_button(self,view,1):view.button("返回總覽","back",1)
         await respond(interaction,embed,view,private=True)
 
 class MonitorView(discord.ui.View):
@@ -165,6 +162,7 @@ class MonitorView(discord.ui.View):
 
     async def interaction_check(self,interaction):
         try:
+            check_version(self.session, self)
             self.session.scope(interaction)
             return True
         except (RosterError,sqlite3.Error):
@@ -178,11 +176,15 @@ class MonitorView(discord.ui.View):
     async def action(self,interaction,action):
         s=self.session
         try:
+            check_version(self.session, self)
             s.scope(interaction)
             if s.lock.locked():
                 await notice(interaction,"監控中心更新中，請稍候。")
                 return
             async with s.lock:
+                if action=="resume":
+                    await resume(s,interaction)
+                    return
                 if action=="back":
                     from .ops_hub import open_ops_hub
                     await open_ops_hub(s.cog,interaction)

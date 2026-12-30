@@ -6,12 +6,14 @@ import secrets
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import discord
+from utils.panel_navigation import check_current, check_destination, visit, return_button, resume, check_version, panel_version
 
 from .member_hub import permission_scope, notice, clean, COLOR
 from utils.member_management_v2 import RosterError, page_slice
+from utils.discord_panel import TZ, defer_private, render_private
+from utils.operations_home import OperationsHomeStore
 from utils.permissions import has_admin_role
 from utils.gift_dashboard import GiftDashboardStore, LABELS, eligible_status
 from utils.gift_redemption_v2 import SUCCESS_STATUSES, RETRYABLE_STATUSES
@@ -35,7 +37,7 @@ def local_time(value):
     if not value:
         return "尚無新版紀錄"
     try:
-        return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).astimezone(ZoneInfo("Asia/Taipei")).strftime("%m/%d %H:%M")
+        return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).astimezone(TZ).strftime("%m/%d %H:%M")
     except (ValueError,TypeError):
         return "時間未知"
 
@@ -44,14 +46,9 @@ def successful(counts):
     return sum(counts.get(x,0) for x in SUCCESS_STATUSES)
 
 
-async def respond(interaction,embed,view,private=False):
-    kwargs=dict(embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
-    if interaction.response.is_done():
-        await interaction.edit_original_response(content=None,**kwargs)
-    elif interaction.message is not None and (not private or getattr(getattr(interaction.message,"flags",None),"ephemeral",False)):
-        await interaction.response.edit_message(content=None,**kwargs)
-    else:
-        await interaction.response.send_message(ephemeral=True,**kwargs)
+async def respond(interaction,embed,view,private=True):
+    # All management views are private by design, not just member details.
+    await render_private(interaction,embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
 
 
 class GiftSession:
@@ -67,8 +64,11 @@ class GiftSession:
         self.state_filter=None
         self.reason_filter=None
         self.detail_query=""
+        self.active_confirmation=None
+        self.scoped_unknown=False
 
     def reset_details(self,mode="all"):
+        self.scoped_unknown=False
         self.dpage=0
         self.filter=mode
         self.reason_filter=None
@@ -76,6 +76,7 @@ class GiftSession:
         self.detail_query=""
 
     def scope(self,interaction):
+        check_current(self)
         return permission_scope(interaction,self.owner,self.guild)
 
     def current(self,interaction):
@@ -94,8 +95,14 @@ class GiftSession:
 
     async def show(self,interaction,status=None):
         allowed=self.scope(interaction)
+        self.active_confirmation=None
+        await defer_private(interaction)
+        if self.scope(interaction) != allowed:
+            raise RosterError("管理權限已變更，請重新開啟禮品碼中心。")
         alliances=STORE.roster.alliances_for(self.guild,allowed)
-        if self.aid not in {r["alliance_id"] for r in alliances}:
+        available = {a["alliance_id"] for a in alliances}
+        check_destination(self, self.aid, available)
+        if self.aid not in available:
             self.aid=None
             self.code=None
         if self.aid is None and len(alliances)==1:
@@ -113,7 +120,9 @@ class GiftSession:
                 embed.description="沒有可管理的聯盟。"
         else:
             codes=STORE.codes()
-            if self.code not in {r["code"] for r in codes}:
+            available_codes = {r["code"] for r in codes}
+            check_destination(self, self.code, available_codes)
+            if self.code not in available_codes:
                 # Prefer the latest validated code, never imply pending/invalid is usable.
                 self.code=next((r["code"] for r in codes if r["validation"]=="validated"),codes[0]["code"] if codes and self.code_filter=="all" else None)
             result=STORE.overview(self.guild,self.aid,self.code,allowed)
@@ -130,18 +139,18 @@ class GiftSession:
             shown=[r for r in codes if self.code_filter=="all" or r["validation"]==self.code_filter]
             page,self.cpage,pages=page_slice(shown,self.cpage,20)
             if page:
-                view.select("選擇禮品碼",[discord.SelectOption(label=str(r["code"])[:100],value=str(r["code"])[:100],
+                view.select(f"選擇禮品碼（{self.cpage+1}/{pages} 頁）",[discord.SelectOption(label=str(r["code"])[:100],value=str(r["code"])[:100],
                     description=f"{VALIDATION.get(r['validation'],'未知')} · {r['date'] or '日期未知'}"[:100],default=r["code"]==self.code) for r in page],"code",1)
             view.button("上一頁","cprev",2,disabled=self.cpage==0)
             view.button("下一頁","cnext",2,disabled=self.cpage+1>=pages)
-            view.button("所有碼" if self.code_filter=="validated" else "只看有效碼","codefilter",2)
+            view.button("顯示所有碼" if self.code_filter=="validated" else "只看曾驗證碼","codefilter",2)
             if self.code:
                 counts=result["counts"]
                 ok=successful(counts)
                 no=counts.get("NO_RECORD",0)
                 missing=counts.get("NO_STATE",0)
                 fail=result["total"]-ok-no-missing
-                percent=f"{ok/result['total']:.0%}" if result["total"] else "—"
+                percent=("100%" if ok==result["total"] else f"{min(99.9,ok/result['total']*100):.1f}%") if result["total"] else "—"
                 embed.add_field(name=f"禮品碼：{clean(self.code)} · {VALIDATION.get(result['validation'],'未知')}",
                     value=f"成功 {counts.get('SUCCESS',0)}｜已領過 {ok-counts.get('SUCCESS',0)}｜尚無紀錄 {no}\n失敗／待確認 {fail}｜待補州別 {missing}\n覆蓋率：{percent}（已領／現有成員）",inline=False)
                 states=[]
@@ -163,11 +172,12 @@ class GiftSession:
                 view.button("全部成員","details",3)
                 embed.set_footer(text=f"最後紀錄（台灣）：{local_time(result['last'])}｜目前名單統計，非即時遊戲狀態")
             else:
-                embed.add_field(name="禮品碼",value="尚無禮品碼。可新增一個共用碼進行驗證。",inline=False)
+                embed.add_field(name="禮品碼",value="沒有符合篩選的曾驗證碼；切換「顯示所有碼」查看待驗證或無效碼。" if codes else "尚無禮品碼。可新增一個共用碼進行驗證。",inline=False)
         if self.aid is not None:
             view.button("系統健康","health",4)
         view.button("重新整理","refresh",4)
-        view.button("返回設定","back",4)
+        if not return_button(self,view,4):
+            view.button("返回設定","back",4)
         if status:
             embed.description+="\n\n"+status
         await respond(interaction,embed,view)
@@ -177,17 +187,15 @@ class GiftSession:
         if not self.code or self.aid is None:
             raise RosterError("請先選擇聯盟與禮品碼。")
         allowed=self.scope(interaction)
+        self.active_confirmation=None
         aid,code=self.aid,self.code
-        selection=(self.filter,self.state_filter,self.reason_filter,self.detail_query,self.dpage)
+        selection=(self.filter,self.state_filter,self.reason_filter,self.detail_query,self.dpage,self.scoped_unknown)
         # Real Discord: acknowledge before SQLite reads; use a new private reply
         # for public-origin controls. A private source is updated in place.
-        if not interaction.response.is_done() and hasattr(interaction.response,"defer"):
-            if getattr(getattr(interaction.message,"flags",None),"ephemeral",False):
-                await interaction.response.defer()
-            else:
-                await interaction.response.defer(ephemeral=True,thinking=True)
-        result=await asyncio.to_thread(STORE.overview,self.guild,aid,code,allowed)
-        if self.scope(interaction)!=allowed or (self.aid,self.code)!=(aid,code) or selection!=(self.filter,self.state_filter,self.reason_filter,self.detail_query,self.dpage):
+        await defer_private(interaction)
+        read = OperationsHomeStore(STORE).unknown_details if self.scoped_unknown else STORE.overview
+        result=await asyncio.to_thread(read,self.guild,aid,code,allowed)
+        if self.scope(interaction)!=allowed or (self.aid,self.code)!=(aid,code) or selection!=(self.filter,self.state_filter,self.reason_filter,self.detail_query,self.dpage,self.scoped_unknown):
             raise RosterError("管理範圍或篩選已變更，請重新整理。")
         # Recheck scope immediately before rendering, including changed roster
         # ownership of the alliance after the asynchronous lookup.
@@ -202,6 +210,10 @@ class GiftSession:
         embed=discord.Embed(title=f"{clean(result['alliance']['name'],35)}｜{clean(code,40)}",
             description=f"{DETAIL_FILTERS[self.filter]} · {len(details)}/{result['total']} 人"+suffix+
             (f" · {DETAIL_REASONS[self.reason_filter]}" if self.reason_filter else ""),color=COLOR)
+        if self.scoped_unknown:
+            embed.description=f"現有聯盟與州別相符 · 結果不明 {len(details)}/{result['total']} 筆"+suffix
+            if not result["listed"]:
+                embed.add_field(name="歷史紀錄",value="此碼已不在共用碼庫，僅供核對。請勿重送。",inline=False)
         if self.reason_filter:
             embed.add_field(name="處理建議",value=next_step(self.reason_filter),inline=False)
         elif counts:
@@ -218,31 +230,40 @@ class GiftSession:
                 embed.add_field(name=DETAIL_REASONS[key],value="\n".join(lines)[:1024],inline=False)
         else:
             embed.add_field(name="成員",value="沒有符合目前篩選的成員。",inline=False)
-        for key,label in (("unheld","未領／待確認"),("new","無紀錄"),("retry","可重試"),("all","全部")):
-            view.button(label,"detail_"+key,0,style=discord.ButtonStyle.primary if self.filter==key else discord.ButtonStyle.secondary)
+        if not self.scoped_unknown:
+            for key,label in (("unheld","未領／待確認"),("new","無紀錄"),("retry","可重試"),("all","全部")):
+                view.button(label,"detail_"+key,0,style=discord.ButtonStyle.primary if self.filter==key else discord.ButtonStyle.secondary)
         # 24 defined statuses plus the catch-all; including "all" would
         # exceed Discord's 25-option limit in the worst case. Under 'all',
         # use a separate reset button, and list only matching statuses.
         options=[discord.SelectOption(label=f"{DETAIL_REASONS[key]} ({n})"[:100],value=key,default=key==self.reason_filter) for key,n in counts]
         if self.reason_filter and self.reason_filter not in {k for k,_ in counts}:
             options.append(discord.SelectOption(label=f"{DETAIL_REASONS[self.reason_filter]} (0)"[:100],value=self.reason_filter,default=True))
-        if options:
+        if options and not self.scoped_unknown:
             view.select("依原因篩選",options,"detail_reason",1)
         view.button("搜尋成員","detail_search",2)
         view.button("篩選州別","state_filter",2)
-        view.button("清除篩選","detail_clear",2,disabled=not (self.state_filter is not None or self.reason_filter or self.detail_query))
+        view.button("清除篩選","detail_clear",2,disabled=not (self.state_filter is not None or (self.reason_filter and not self.scoped_unknown) or self.detail_query))
         view.button("上一頁","dprev",3,disabled=self.dpage==0)
         view.button("下一頁","dnext",3,disabled=self.dpage+1>=pages)
         view.button("重新整理","detail_refresh",3)
-        if any(r["status"]=="OUTCOME_UNKNOWN" for r in details):
+        if result.get("listed",True) and any(r["status"]=="OUTCOME_UNKNOWN" for r in details):
             view.button("人工核對結果","reconcile",4,disabled=not full_admin(interaction))
-        view.button("返回中心","home",4)
+        if not self.scoped_unknown:
+            view.button("返回中心","home",4)
+        return_button(self,view,4)
         embed.set_footer(text=f"{self.dpage+1}/{pages} 頁 · 本機目前名單／不會送出兌換請求")
         await respond(interaction,embed,view,private=True)
 
     async def settings(self,interaction):
+        if getattr(self, "navigation", None):
+            ids = {a["alliance_id"] for a in STORE.roster.alliances_for(self.guild, self.scope(interaction))}
+            check_destination(self, self.aid, ids)
+            check_destination(self, self.code, {row["code"] for row in STORE.codes()})
         result=self.current(interaction)
+        self.active_confirmation=None
         view=GiftView(self)
+        view.from_settings=True
         embed=discord.Embed(title=f"{clean(result['alliance']['name'])}｜兌換設定",description=f"自動兌換：{'已啟用' if result['auto'] else '已停用'}\n待補州別：{result['missing']} 人\n停用自動兌換不會取消已送出的請求。",color=COLOR)
         is_admin=full_admin(interaction)
         from utils.progress_reports import ProgressStore, MODES
@@ -261,19 +282,24 @@ class GiftSession:
 
     async def confirm(self,interaction,store_mode):
         allowed=self.scope(interaction)
+        target = self.aid, self.code
+        await defer_private(interaction)
+        if self.scope(interaction) != allowed or (self.aid, self.code) != target:
+            raise RosterError("權限或選取範圍已變更，請重新確認。")
         result=STORE.overview(self.guild,self.aid,self.code,allowed)
         targets=[r for r in result["details"] if result["validation"]=="validated" and r["state"] is not None and eligible_status(r["status"],store_mode)]
         fids=[r["fid"] for r in targets]
         if not fids:
             raise RosterError("目前沒有符合條件的成員或禮品碼未驗證。")
         title="首次兌換" if store_mode=="new" else "暫時失敗重試"
-        embed=discord.Embed(title=f"確認{title}",description=f"禮品碼：{clean(self.code)}\n符合條件：{len(fids)} 人\n僅處理目前聯盟的合格成員（不限州別），執行時再次檢查州別、成功紀錄與權限。",color=COLOR)
+        embed=discord.Embed(title=f"確認{title}",description=f"聯盟：{clean(result['alliance']['name'])}\n禮品碼：{clean(self.code)}\n符合條件：{len(fids)} 人\n僅處理目前聯盟的合格成員（不限州別），執行時再次檢查州別、成功紀錄與權限。",color=COLOR)
         names="\n".join(f"{clean(r['nickname'],35)} · FID {r['fid']}" for r in targets[:10])
         if len(targets)>10:
             names+=f"\n另有 {len(targets)-10} 位符合條件成員"
         embed.add_field(name="本次候選名單（最多顯示10人）",value=names[:1024],inline=False)
         embed.add_field(name="安全範圍",value="不受明細搜尋或州別篩選影響；已領及送出結果不明者不會加入。",inline=False)
         view=ConfirmGiftView(self,store_mode,self.aid,self.code,fids)
+        self.active_confirmation=view
         view.button("確認加入佇列","confirm",0,style=discord.ButtonStyle.success)
         view.button("取消","home",0)
         await respond(interaction,embed,view,private=True)
@@ -300,6 +326,7 @@ class GiftView(discord.ui.View):
 
     async def interaction_check(self,interaction):
         try:
+            check_version(self.session, self)
             self.session.scope(interaction)
             return True
         except (RosterError,sqlite3.Error):
@@ -313,7 +340,11 @@ class GiftView(discord.ui.View):
     async def action(self,interaction,action,value=None):
         s=self.session
         try:
+            check_version(self.session, self)
             allowed=s.scope(interaction)
+            if action=="resume":
+                await resume(s,interaction)
+                return
             if action=="back":
                 await interaction.client.get_cog("Alliance")._show_settings_menu(interaction,from_button=True)
                 return
@@ -323,12 +354,12 @@ class GiftView(discord.ui.View):
                 s.aid,s.code,s.cpage=aid,None,0
                 s.reset_details()
             elif action=="portfolio":
-                from .portfolio_hub import open_portfolio_hub
-                await open_portfolio_hub(s.cog,interaction)
+                from .portfolio_hub import PortfolioSession
+                await visit(s,PortfolioSession(s.cog,interaction),interaction,("禮品碼中心","gifts"))
                 return
             elif action in {"switch","server"}:
-                from .ops_hub import open_ops_hub
-                await open_ops_hub(s.cog,interaction,s.code)
+                from .ops_hub import OpsSession
+                await visit(s,OpsSession(s.cog,interaction,s.code),interaction,("禮品碼中心","gifts"))
                 return
             elif action=="aprev":
                 s.apage-=1
@@ -351,8 +382,11 @@ class GiftView(discord.ui.View):
                         s.code=valid[0] if valid else None
                         s.reset_details()
             elif action=="health":
-                from .health_hub import open_health_hub
-                await open_health_hub(s.cog,interaction,s.aid,s.code,s.state_filter)
+                from .health_hub import HealthSession
+                settings = getattr(self, "from_settings", False)
+                await visit(s,HealthSession(s.cog,interaction,s.aid,s.code,s.state_filter),interaction,
+                            ("兌換設定","gift settings") if settings else ("禮品碼中心","gifts"),
+                            return_method="settings" if settings else "show")
                 return
             elif action=="add":
                 await interaction.response.send_modal(AddCodeModal(s))
@@ -380,7 +414,10 @@ class GiftView(discord.ui.View):
                     s.reason_filter=value
                     s.dpage=0
                 elif action=="detail_clear":
-                    s.reset_details(s.filter)
+                    if s.scoped_unknown:
+                        s.state_filter,s.detail_query,s.dpage=None,"",0
+                    else:
+                        s.reset_details(s.filter)
                 elif action=="state_clear":
                     s.state_filter=None
                     s.dpage=0
@@ -389,6 +426,7 @@ class GiftView(discord.ui.View):
                 elif action=="dnext":
                     s.dpage+=1
                 elif action!="detail_refresh":
+                    s.scoped_unknown=False
                     s.filter=action.removeprefix("detail_")
                     s.reason_filter=None
                     s.dpage=0
@@ -427,7 +465,18 @@ class GiftView(discord.ui.View):
                     await s.cog.show_settings_menu(interaction)
                     return
                 if action=="disable":
-                    STORE.set_auto(s.guild,s.aid,False,allowed)
+                    result=s.current(interaction)
+                    if not result["auto"]:
+                        await s.settings(interaction)
+                        return
+                    view=ConfirmDisableView(s,s.aid)
+                    s.active_confirmation=view
+                    embed=discord.Embed(title="確認停用自動兌換",color=COLOR,
+                        description=f"聯盟：{clean(result['alliance']['name'])}\n停用後不會自動安排新兌換；尚未執行的自動工作會再次檢查設定。已送出的請求不能撤回，手動排程不一定取消。\n確認後可從聯盟設定精靈再次啟用。")
+                    view.button("確認停用","disable_confirm",0,style=discord.ButtonStyle.danger)
+                    view.button("取消","cancel",0)
+                    await respond(interaction,embed,view)
+                    return
                 await s.settings(interaction)
                 return
             await s.show(interaction)
@@ -435,45 +484,83 @@ class GiftView(discord.ui.View):
             await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請重新整理。")
 
 
+class ConfirmDisableView(GiftView):
+    def __init__(self,session,aid):
+        super().__init__(session)
+        self.aid=aid
+        self.finished=False
+
+    async def action(self,interaction,action,value=None):
+        s=self.session
+        try:
+            check_version(self.session, self)
+            allowed=s.scope(interaction)
+            if not full_admin(interaction) or s.aid!=self.aid or self.finished or s.active_confirmation is not self:
+                raise RosterError("權限或確認畫面已變更，請重新開啟兌換設定。")
+            if action not in {"cancel","disable_confirm"}:
+                raise RosterError("請使用確認畫面的按鈕。")
+            self.finished=True
+            if action=="disable_confirm":
+                STORE.set_auto(s.guild,self.aid,False,allowed)
+            await s.settings(interaction)
+        except (RosterError,sqlite3.Error) as exc:
+            await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請重新整理確認設定。")
+
+
 class ConfirmGiftView(GiftView):
     def __init__(self,session,mode,aid,code,fids):
         super().__init__(session)
         self.mode,self.aid,self.code,self.fids=mode,aid,code,set(fids)
+        self.finished=False
+        self.confirm_lock=asyncio.Lock()
 
     async def action(self,interaction,action,value=None):
-        if action!="confirm":
-            await super().action(interaction,action,value)
-            return
         s=self.session
         try:
+            check_version(self.session, self)
             allowed=s.scope(interaction)
-            if (s.aid,s.code)!=(self.aid,self.code):
-                raise RosterError("管理範圍已改變，請重新確認。")
-            eligible=set(STORE.eligible(s.guild,self.aid,self.code,self.mode,allowed)) & self.fids
-            if not eligible:
-                raise RosterError("合格成員已變更，沒有工作加入佇列。")
-            queued=await s.cog.add_to_validation_queue(self.code,"gift-dashboard",operation_type="dashboard_redemption",
-                alliance_id=self.aid,interaction=interaction,target_mode=self.mode,target_fids=eligible,expected_guild=s.guild)
-            await s.show(interaction,f"✅ 已加入佇列，最多 {len(eligible)} 位符合條件成員。" if queued else "此聯盟及禮品碼已有排程，未重複加入。")
+            if self.finished or self.confirm_lock.locked() or s.active_confirmation is not self:
+                raise RosterError("此確認畫面已處理或正在處理，請使用最新畫面。")
+            async with self.confirm_lock:
+                if (s.aid,s.code)!=(self.aid,self.code):
+                    raise RosterError("管理範圍已改變，請重新確認。")
+                if action=="home":
+                    self.finished=True
+                    await s.show(interaction,"已取消，本次未建立兌換工作。")
+                    return
+                if action!="confirm":
+                    raise RosterError("請使用確認畫面的按鈕。")
+                eligible=set(STORE.eligible(s.guild,self.aid,self.code,self.mode,allowed)) & self.fids
+                if not eligible:
+                    raise RosterError("合格成員已變更，沒有工作加入佇列。")
+                # Consume before any external await. A late double click or a
+                # rendering failure cannot re-submit the same confirmation.
+                self.finished=True
+                queued=await s.cog.add_to_validation_queue(self.code,"gift-dashboard",operation_type="dashboard_redemption",
+                    alliance_id=self.aid,interaction=interaction,target_mode=self.mode,target_fids=eligible,expected_guild=s.guild)
+                await s.show(interaction,f"✅ 已加入佇列，最多 {len(eligible)} 位符合條件成員。" if queued else "此聯盟及禮品碼已有排程，未重複加入。")
         except (RosterError,sqlite3.Error) as exc:
-            await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請重新整理。")
+            await notice(interaction,str(exc) if isinstance(exc,RosterError) else "資料庫忙碌，請先重新整理確認是否入列。")
 
 
 class StateFilterModal(discord.ui.Modal):
     def __init__(self,session):
         super().__init__(title="篩選州別",custom_id=PREFIX+"state:"+secrets.token_hex(8),timeout=300)
         self.session=session
+        self.panel_version = panel_version(session)
         self.aid,self.code=session.aid,session.code
-        self.state=discord.ui.TextInput(label="輸入州別",placeholder="4534 或 #4534",max_length=20)
+        self.state=discord.ui.TextInput(label="州別（留空＝全部）",placeholder="4534 或 #4534",default=str(session.state_filter) if session.state_filter is not None else None,required=False,max_length=20)
         self.add_item(self.state)
 
     async def on_submit(self,interaction):
         try:
+            check_version(self.session, self)
             from utils.member_management_v2 import positive
             self.session.scope(interaction)
             if (self.session.aid,self.session.code)!=(self.aid,self.code):
                 raise RosterError("聯盟或禮品碼已變更，請重新篩選。")
-            self.session.state_filter=positive(self.state.value.strip().lstrip("#"),"州別")
+            raw=self.state.value.strip().removeprefix("#")
+            self.session.state_filter=positive(raw,"州別") if raw else None
             self.session.dpage=0
             await self.session.details(interaction)
         except (RosterError,sqlite3.Error) as exc:
@@ -485,13 +572,15 @@ class DetailSearchModal(discord.ui.Modal):
     def __init__(self,session):
         super().__init__(title="搜尋兌換成員",custom_id=PREFIX+"detail_search:"+secrets.token_hex(8),timeout=300)
         self.session=session
+        self.panel_version = panel_version(session)
         self.aid,self.code=session.aid,session.code
-        self.query=discord.ui.TextInput(label="暱稱、FID 或 #州別",placeholder="輸入部分暱稱、FID 或州別",max_length=60,required=False)
+        self.query=discord.ui.TextInput(label="暱稱、FID 或 #州別",placeholder="輸入部分暱稱、FID 或州別",default=session.detail_query or None,max_length=60,required=False)
         self.add_item(self.query)
 
     async def on_submit(self,interaction):
         s=self.session
         try:
+            check_version(self.session, self)
             s.scope(interaction)
             if (s.aid,s.code)!=(self.aid,self.code):
                 raise RosterError("聯盟或禮品碼已變更，請重新搜尋。")
@@ -506,6 +595,7 @@ class ReconcileModal(discord.ui.Modal):
     def __init__(self,session):
         super().__init__(title="人工核對兌換結果",custom_id=PREFIX+"reconcile:"+secrets.token_hex(8),timeout=300)
         self.session=session
+        self.panel_version = panel_version(session)
         self.aid,self.code=session.aid,session.code
         self.fid=discord.ui.TextInput(label="待確認成員 FID",placeholder="請對照遊戲本人帳號",max_length=24)
         self.result=discord.ui.TextInput(label="已確認遊戲結果後，輸入確認已領或確認未領",placeholder="不確定時請取消，勿猜測。",max_length=10)
@@ -515,6 +605,7 @@ class ReconcileModal(discord.ui.Modal):
     async def on_submit(self,interaction):
         s=self.session
         try:
+            check_version(self.session, self)
             allowed=s.scope(interaction)
             if not full_admin(interaction) or (s.aid,s.code)!=(self.aid,self.code):
                 raise RosterError("權限或選定範圍已改變，請重新開始。")
@@ -524,6 +615,11 @@ class ReconcileModal(discord.ui.Modal):
             outcome=self.result.value.strip()
             if outcome not in {"確認已領","確認未領"}:
                 raise RosterError("請先在遊戲確認，再輸入完整確認文字。")
+            if s.scoped_unknown:
+                current=OperationsHomeStore(STORE).unknown_details(s.guild,self.aid,self.code,allowed)
+                visible=select_rows(current["details"],s.filter,s.state_filter,s.detail_query)
+                if not current["listed"] or fid not in {row["fid"] for row in visible}:
+                    raise RosterError("這個 FID 已不在目前可核對的範圍，請重新整理。")
             reconcile_unknown(STORE,s.guild,self.aid,self.code,fid,interaction.user.id,outcome=="確認已領",allowed)
             await notice(interaction,"已保留人工核對紀錄。"+("已標記已領，不再送出。" if outcome=="確認已領" else "已解除保護，可由暫時失敗重試或下一次自動補兌換處理。此操作本身不送出請求。"))
         except (RosterError,sqlite3.Error) as exc:
@@ -534,14 +630,19 @@ class AddCodeModal(discord.ui.Modal):
     def __init__(self,session):
         super().__init__(title="新增共用禮品碼",custom_id=PREFIX+"add:"+secrets.token_hex(8),timeout=300)
         self.session=session
+        self.panel_version = panel_version(session)
+        self.aid=session.aid
         self.code=discord.ui.TextInput(label="禮品碼",placeholder="驗證後依已啟用的聯盟自動兌換",min_length=4,max_length=40)
         self.add_item(self.code)
 
     async def on_submit(self,interaction):
         s=self.session
         try:
+            check_version(self.session, self)
             allowed=s.scope(interaction)
-            STORE.roster.members(s.guild,s.aid,allowed)
+            if s.aid != self.aid:
+                raise RosterError("聯盟已切換，請重新開啟新增禮品碼。")
+            STORE.roster.members(s.guild,self.aid,allowed)
             code=s.cog.clean_gift_code(self.code.value)
             if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}",code):
                 raise RosterError("請輸入有效格式的禮品碼。")

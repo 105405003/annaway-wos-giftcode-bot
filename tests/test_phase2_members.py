@@ -245,9 +245,15 @@ class HubTests(Fixture, unittest.IsolatedAsyncioTestCase):
         i=interaction()
         await self.hub.HubView(self.session).action(i,"transfer")
         view=i.last["view"]
-        await view.action(interaction(),"target","2")
+        choice=interaction()
+        await view.action(choice,"target","2")
         self.assertEqual(len(self.store.members(101,2)[1]),0)
+        # A delayed click from before selecting a destination cannot transfer.
         await view.action(interaction(),"confirm")
+        self.assertEqual(len(self.store.members(101,2)[1]),0)
+        fresh=choice.last["view"]
+        self.assertTrue(set(c.custom_id for c in view.children).isdisjoint(c.custom_id for c in fresh.children))
+        await fresh.action(interaction(),"confirm")
         self.assertEqual(self.store.members(101,2)[1][0]["fid"],100)
 
     async def test_long_list_component_limits(self):

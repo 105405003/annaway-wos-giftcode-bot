@@ -262,6 +262,8 @@ class HealthUITests(HealthFixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.health.config(101,1)["intake_id"],10)
         k=interaction(role="admin")
         await channel_view.action(k,"save")
+        self.assertEqual(self.health.config(101,1)["intake_id"],10)
+        await j.last["view"].action(interaction(role="admin"),"save")
         self.assertEqual(self.health.config(101,1)["intake_id"],11)
 
     async def test_foreign_channel_and_revoked_admin_rejected(self):
@@ -272,6 +274,6 @@ class HealthUITests(HealthFixture,unittest.IsolatedAsyncioTestCase):
         j=interaction(role="admin")
         await v.action(j,"select_channel",10)
         k=interaction(role="manager")
-        await v.action(k,"save")
+        await j.last["view"].action(k,"save")
         self.assertIn("權限",k.last["content"])
         self.assertEqual(self.health.config(101,1)["progress_id"],11)
