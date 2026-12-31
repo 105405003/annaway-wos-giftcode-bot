@@ -180,6 +180,7 @@ class SettingsUXTests(unittest.IsolatedAsyncioTestCase):
         from utils.discord_panel import render_private
         d=fake_discord()
         class Member:
+            id=7
             display_name="Test"
             roles=[]
         d.Member=Member
@@ -200,11 +201,12 @@ class SettingsUXTests(unittest.IsolatedAsyncioTestCase):
         await ns["_show_settings_menu"](None,i)
         return i.last
 
-    async def test_admin_menu_has_nine_visible_entries_in_five_rows(self):
+    async def test_admin_menu_has_ten_visible_entries_in_five_rows(self):
         result=await self.render_menu(True)
         self.assertTrue(result["ephemeral"])
         children=result["view"].children
-        self.assertEqual(len(children),9)
+        self.assertEqual(len(children),10)
+        self.assertEqual(children[-1].custom_id,"annaway_support:open")
         self.assertEqual(max(x.row for x in children),4)
         self.assertIn("annaway_portfolio_entry",[x.custom_id for x in children])
         self.assertIn("annaway_monitor_entry",[x.custom_id for x in children])
@@ -212,6 +214,8 @@ class SettingsUXTests(unittest.IsolatedAsyncioTestCase):
     async def test_manager_menu_does_not_show_admin_controls(self):
         result=await self.render_menu(False)
         ids=[x.custom_id for x in result["view"].children]
+        self.assertEqual(len(ids),8)
+        self.assertIn("annaway_support:open",ids)
         self.assertNotIn("permission_management",ids)
         self.assertNotIn("alliance_operations",ids)
         self.assertIn("annaway_portfolio_entry",ids)
