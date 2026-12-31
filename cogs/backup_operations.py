@@ -9,6 +9,7 @@ import pyzipper
 import shutil
 import traceback
 from i18n_manager import i18n, _
+from utils import PRODUCT_NAME
 from utils.permissions import check_permission
 
 class BackupOperations(commands.Cog):
@@ -252,7 +253,7 @@ To restore:
 2. Replace your db/ folder contents with these files
 3. Restart the bot
 
-🤖 WOS Discord Bot Backup System
+🤖 {PRODUCT_NAME}
 """
                         zf.writestr("README.txt", readme_content)
                 else:
@@ -278,7 +279,7 @@ To restore:
 2. Replace your db/ folder contents with these files
 3. Restart the bot
 
-🤖 WOS Discord Bot Backup System
+🤖 {PRODUCT_NAME}
 """
                         zf.writestr("README.txt", readme_content)
                 
@@ -315,7 +316,7 @@ To restore:
 
 ⚠️ This backup expires in 30 days from Discord
 
-🤖 WOS Discord Bot Backup System
+🤖 {PRODUCT_NAME}
 """
                             zf.writestr("README.txt", readme_content)
                     else:
@@ -343,7 +344,7 @@ To restore:
 
 ⚠️ This backup expires in 30 days from Discord
 
-🤖 WOS Discord Bot Backup System
+🤖 {PRODUCT_NAME}
 """
                             zf.writestr("README.txt", readme_content)
                     
@@ -357,7 +358,7 @@ To restore:
                         dm_channel = user.dm_channel or await user.create_dm()
                         
                         embed = discord.Embed(
-                            title="💾 Database Backup",
+                            title=f"💾 {PRODUCT_NAME} | Backup",
                             description=(
                                 f"**Backup Details**\n"
                                 f"━━━━━━━━━━━━━━━━━━━━━━\n"

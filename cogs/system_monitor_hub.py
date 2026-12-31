@@ -257,7 +257,7 @@ async def send_alerts(cog):
             info=inspect_channel(cog.bot,cid,guild,"progress")
             if info["status"]!="ok":continue
             english=prefs.language=="en"
-            embed=discord.Embed(title="WOS | System alert" if english else "WOS｜系統異常提醒",description="\n".join("• "+x for x in warnings)[:1800],
+            embed=discord.Embed(title="Annaway | System alert" if english else "Annaway｜系統異常提醒",description="\n".join("• "+x for x in warnings)[:1800],
                 color=0xE7A84F)
             embed.set_footer(text="Use /operations → Monitor for local review. No automatic resend." if english else "請以 /operations → 系統監控 查看資料與處理建議；未自動重送。")
             await asyncio.wait_for(info["channel"].send(embed=embed,allowed_mentions=discord.AllowedMentions.none()),8)

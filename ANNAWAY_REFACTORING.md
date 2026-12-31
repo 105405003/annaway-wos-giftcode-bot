@@ -1,8 +1,11 @@
-# Annaway WOS Gift Code Bot - Refactoring Documentation
+# Annaway WOS Redeemer - Refactoring Documentation
 
 ## Overview
 
-This is a customized fork of the Whiteout Survival Discord Bot, refactored for Annaway Studio with:
+Annaway Studio maintains this modified version. See the [original project and author credits](ANNAWAY_NOTICE.md) and [license terms](LICENSE).
+
+This guide covers the following changes.
+
 - **Multi-guild data separation** - Each Discord server sees only its own alliances
 - **Simple role-based permissions** - Only `Annaway_Admin` and `Annaway_Manager` roles can manage
 - **Clean, self-contained codebase** - No auto-update system, minimal dependencies

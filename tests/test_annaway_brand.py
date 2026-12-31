@@ -1,7 +1,10 @@
 """Offline checks for the product name in Discord and exported reports."""
+import ast
 import importlib.util
+import re
 import sqlite3
 import sys
+import unicodedata
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -12,6 +15,7 @@ from test_phase2_members import Fixture, ROOT, fake_discord, interaction
 
 def load_cog(name):
     discord = fake_discord()
+    discord.Member = object
     discord.Color = SimpleNamespace(blue=lambda: 1, green=lambda: 2, orange=lambda: 3, red=lambda: 4)
     discord.File = lambda stream, filename: stream
     discord.ui.button = discord.ui.select = lambda **kwargs: lambda callback: callback
@@ -37,9 +41,10 @@ class BrandTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.addCleanup(language.stop)
 
     def assert_product_copy(self, text):
-        self.assertNotRegex(text,
+        self.assertNotRegex(
+            unicodedata.normalize("NFKC", text),
             r"(?i)WOSLand|Reloisback|Whiteout (Survival )?Discord Bot|whiteout-project/bot|"
-            r"Custom Fork|\[(BOT_STATUS|SUPPORT_OPS|MENU)\.")
+            r"WOS Discord Bot|WOS Gift ?Code Bot|Custom Fork|\[(BOT_STATUS|SUPPORT_OPS|MENU|SETTINGS)\.")
 
     async def test_support_and_about_are_private_with_notice_access(self):
         support = load_cog("support_operations")
@@ -60,10 +65,61 @@ class BrandTests(Fixture, unittest.IsolatedAsyncioTestCase):
             embed = request.last["embed"]
             self.assertIn("Annaway", embed.title)
             self.assert_product_copy(embed.description)
-            self.assertIn(docs + "README.md", embed.description)
+            links = re.findall(r"https?://[^\s)]+", embed.description)
             if callback == view.about_project_button:
-                self.assertIn(docs + "LICENSE", embed.description)
-                self.assertIn(docs + "ANNAWAY_NOTICE.md", embed.description)
+                self.assertEqual(links, [docs + "LICENSE", docs + "ANNAWAY_NOTICE.md"])
+            else:
+                self.assertEqual(links, [])
+                for action in ("/player", "登記角色", "申請紀錄", "禮品碼紀錄", "/settings", "憑證"):
+                    self.assertIn(action, embed.description)
+
+    def test_localized_settings_titles(self):
+        self.assertEqual(self.tw.get("settings_menu", "SETTINGS"), "設定選單")
+        self.assertEqual(self.tw.get("other_features", "SETTINGS"), "Annaway｜其他功能")
+
+    def test_shared_discord_footers(self):
+        discord = fake_discord()
+        discord.Guild = object
+        discord.abc = SimpleNamespace(User=object)
+        spec = importlib.util.spec_from_file_location("brand_embeds", ROOT / "utils/embeds.py")
+        embeds = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"discord": discord}):
+            spec.loader.exec_module(embeds)
+        for build, args in (
+            (embeds.build_admin_log_embed, ("Log", "Details")),
+            (embeds.build_success_embed, ("OK", "Details")),
+            (embeds.build_warning_embed, ("Warning", "Details")),
+            (embeds.build_error_embed, ("Error", "Details")),
+            (embeds.build_info_embed, ("Info", "Details")),
+            (embeds.build_member_operation_embed, ("Add", "Example", 1, "ICE")),
+            (embeds.build_gift_operation_embed, ("Check", "TEST")),
+            (embeds.build_attendance_embed, ("ICE", "2026-12-31", 1, 1, 2)),
+        ):
+            with self.subTest(template=build.__name__):
+                self.assertEqual(build(*args).footer["text"], "Annaway WOS Redeemer")
+
+    def test_no_legacy_product_labels_in_runtime_strings(self):
+        # Runtime copy only. Source credits and API configuration aren't product labels.
+        paths = [ROOT / name for name in ("main.py", "permission_manager.py", "i18n_manager.py")]
+        for folder in ("cogs", "utils", "i18n"):
+            paths.extend((ROOT / folder).rglob("*.py"))
+        for path in paths:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            excluded = set()
+            if ast.get_docstring(tree, clean=False) is not None:
+                excluded.add(tree.body[0].value)
+            if path.name == "bot_operations.py":
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == "latest_release_url" for t in node.targets
+                    ):
+                        excluded.add(node.value)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in excluded:
+                    try:
+                        self.assert_product_copy(node.value)
+                    except AssertionError:
+                        self.fail(f"Check product copy in {path.name}:{node.lineno}")
 
     async def startup(self, enabled):
         welcome = load_cog("wel")
@@ -119,7 +175,7 @@ class BrandTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
     def test_bootstrap_and_documentation_entry_points(self):
         self.assert_product_copy((ROOT / "docker/bootstrap.sh").read_text())
-        for page in ("README.md", "README_ANNAWAY.md"):
-            intro = (ROOT / page).read_text().split("\n## ", 1)[0]
+        for page in ("README.md", "README_ANNAWAY.md", "ANNAWAY_REFACTORING.md"):
+            intro = (ROOT / page).read_text().split("## 📄 Credits & License", 1)[0]
             self.assertIn("Annaway WOS Redeemer", intro)
             self.assert_product_copy(intro)

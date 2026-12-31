@@ -11,6 +11,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from .login_handler import LoginHandler
 from i18n_manager import i18n, _
+from utils import PRODUCT_NAME
 from permission_manager import permission_manager, PermissionLevel
 from utils.permissions import requires_annaway_role
 
@@ -144,7 +145,7 @@ class Control(commands.Cog):
                     description="\n\n".join(current_chunk),
                     color=color
                 )
-                embed.set_footer(text="Alliance Control System")
+                embed.set_footer(text=PRODUCT_NAME)
                 await channel.send(embed=embed)
                 current_chunk = [desc]
                 current_length = desc_length

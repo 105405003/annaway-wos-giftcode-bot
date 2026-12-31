@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 from i18n_manager import _
+from utils.messages import help_message
 
 PROJECT_DOCS = "https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development"
 
@@ -34,15 +35,7 @@ class SupportOperations(commands.Cog):
     async def show_support_info(self, interaction: discord.Interaction):
         support_embed = discord.Embed(
             title="Annaway｜使用支援",
-            description=(
-                "有操作或兌換問題，請聯絡此機器人的管理員。\n"
-                "回報時請提供操作名稱、發生時間及錯誤訊息；勿提供 Bot Token 或其他憑證。\n\n"
-                "**管理工具**\n"
-                "・`/gifts`：禮品碼總覽、成員診斷與持久化任務\n"
-                "・`/members`：聯盟成員管理\n"
-                "・`/settings`：聯盟與機器人設定\n\n"
-                f"[Annaway 使用說明]({PROJECT_DOCS}/README.md)"
-            ),
+            description=help_message(),
             color=discord.Color.blue()
         )
         await interaction.response.send_message(embed=support_embed, ephemeral=True)
@@ -75,7 +68,6 @@ class SupportView(discord.ui.View):
                 "・多伺服器與多聯盟管理\n"
                 "・禮品碼自動兌換、持久化佇列及防重複處理\n"
                 "・共用頻道智慧通知及系統監控\n\n"
-                f"[使用說明]({PROJECT_DOCS}/README.md) · "
                 f"[授權]({PROJECT_DOCS}/LICENSE) · "
                 f"[第三方聲明]({PROJECT_DOCS}/ANNAWAY_NOTICE.md)"
             ),

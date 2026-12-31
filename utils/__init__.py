@@ -1,2 +1,3 @@
-# Utils module for Annaway WOS Gift Code Bot
+"""Shared Annaway presentation constants."""
 
+PRODUCT_NAME = "Annaway WOS Redeemer"

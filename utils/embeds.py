@@ -9,6 +9,8 @@ import discord
 from datetime import datetime
 from typing import Optional
 
+from utils import PRODUCT_NAME
+
 
 # Annaway 主題顏色
 ANNAWAY_COLOR = 0x5865F2  # Discord Blurple
@@ -72,7 +74,7 @@ def build_admin_log_embed(
     if add_timestamp:
         embed.timestamp = datetime.utcnow()
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -102,7 +104,7 @@ def build_success_embed(
     if add_timestamp:
         embed.timestamp = datetime.utcnow()
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -132,7 +134,7 @@ def build_error_embed(
     if add_timestamp:
         embed.timestamp = datetime.utcnow()
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -162,7 +164,7 @@ def build_warning_embed(
     if add_timestamp:
         embed.timestamp = datetime.utcnow()
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -192,7 +194,7 @@ def build_info_embed(
     if add_timestamp:
         embed.timestamp = datetime.utcnow()
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -256,7 +258,7 @@ def build_member_operation_embed(
             inline=False
         )
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -332,7 +334,7 @@ def build_gift_operation_embed(
             inline=False
         )
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 
@@ -409,7 +411,7 @@ def build_attendance_embed(
             inline=False
         )
     
-    embed.set_footer(text="Annaway WOS Giftcode Bot")
+    embed.set_footer(text=PRODUCT_NAME)
     
     return embed
 

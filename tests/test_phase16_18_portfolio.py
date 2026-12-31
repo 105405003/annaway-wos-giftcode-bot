@@ -322,7 +322,7 @@ class PreferencesUI(MonitorFixture,unittest.IsolatedAsyncioTestCase):
         await self.ui.send_alerts(self.cog)
         self.assertEqual(ch.send.await_count,1)
         msg=ch.send.call_args.kwargs["embed"]
-        self.assertEqual(msg.title,"WOS | System alert")
+        self.assertEqual(msg.title,"Annaway | System alert")
         self.assertIn("unknown redemption outcomes",msg.description)
         self.assertNotIn("API access",msg.description)
         self.assertNotIn("TEST",msg.description)

@@ -243,7 +243,7 @@ GIFT_CODE = {
 OTHER_FEATURES = {
     "other_features": "其他功能",
     "access_other_features": "存取其他功能",
-    "created_by_user_request": "此模組是根據用戶要求創建的",
+    "created_by_user_request": "查看聯盟統計，或管理收碼頻道與備份。",
     "available_operations": "可用操作",
     "separator": "━━━━━━━━━━━━━━━━━━━━━━",
     "backup_system": "備份系統",
@@ -285,8 +285,8 @@ SUPPORT_OPS = {
     "please_select_operation": "請選擇操作：",
     "available_operations": "可用操作",
     "separator": "━━━━━━━━━━━━━━━━━━━━━━",
-    "request_support": "請求支援",
-    "get_help_support": "取得協助和支援",
+    "request_support": "使用說明",
+    "get_help_support": "查看角色登記、兌換紀錄與求助方式",
     "about_project": "關於 Annaway",
     "project_information": "功能、授權與第三方聲明",
     "bot_support_information": "機器人支援資訊",
@@ -308,6 +308,8 @@ SUPPORT_OPS = {
 
 # 命令描述相關
 SETTINGS = {
+    "settings_menu": MENU["settings_menu"],
+    "other_features": "Annaway｜" + MENU["other_features"],
     "open_settings_menu": "開啟設定選單"
 }
 

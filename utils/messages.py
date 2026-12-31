@@ -5,6 +5,7 @@ Annaway Message Templates
 統一的使用者訊息模板，提供一致的錯誤和提示訊息
 """
 
+from utils import PRODUCT_NAME
 from utils.permissions import ADMIN_ROLE_NAME, MANAGER_ROLE_NAME
 
 
@@ -238,23 +239,18 @@ def batch_operation_summary(
 
 
 def help_message() -> str:
-    """
-    一般性幫助訊息
-    
-    Returns:
-        格式化的幫助訊息
-    """
+    """Short, in-app help for players and managers."""
     return (
-        "📚 **Annaway WOS Giftcode Bot 說明**\n\n"
-        "**主要功能**\n"
-        "🎁 自動發送禮包碼\n"
-        "👥 聯盟成員管理\n"
-        "📋 出席記錄追蹤\n"
-        "📊 統計資料分析\n\n"
-        "**開始使用**\n"
-        "使用 `/settings` 指令來設定機器人。\n\n"
-        "**需要協助？**\n"
-        "請參考文件或聯絡 Annaway Studio 支援團隊。"
+        f"**{PRODUCT_NAME}**\n"
+        "在伺服器輸入 `/player` 開啟我的玩家中心。\n\n"
+        "**登記角色**\n"
+        "點「登記角色」→「選擇聯盟」→「填寫登記資料」。送出後可到「申請紀錄」查看進度。\n\n"
+        "**查詢兌換進度**\n"
+        "綁定後選擇角色，點「禮品碼紀錄」。若結果不明，請先聯絡管理員，避免重複送出。\n\n"
+        "**管理工具**\n"
+        "`/operations` 營運總覽 · `/gifts` 禮品碼\n"
+        "`/members` 成員管理 · `/settings` 設定\n\n"
+        "需要協助時，請私訊本伺服器管理員，附上操作名稱、時間與錯誤訊息。請勿提供密碼或憑證。"
     )
 
 

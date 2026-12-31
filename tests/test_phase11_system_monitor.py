@@ -169,6 +169,7 @@ class UITests(MonitorFixture,unittest.IsolatedAsyncioTestCase):
         await self.ui.send_alerts(self.cog)
         await self.ui.send_alerts(self.cog)
         self.assertEqual(ch.send.await_count,1)
+        self.assertEqual(ch.send.call_args.kwargs["embed"].title,"Annaway｜系統異常提醒")
         self.assertIn("禁止自動重送",ch.send.call_args.kwargs["embed"].description)
         self.assertNotIn("TEST",ch.send.call_args.kwargs["embed"].description)
     async def test_no_optin_no_alert_and_cross_guild_blocked(self):
