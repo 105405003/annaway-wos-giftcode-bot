@@ -15,6 +15,44 @@ from utils.permissions import (
     check_guild_context,
 )
 
+
+# The release channel ships this cog, but not the legacy SupportOperations cog
+# or its translation files. Keep the deployed pages and their callbacks together.
+def _support_embed(about):
+    if about:
+        docs = "https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development"
+        embed = discord.Embed(
+            title="關於 Annaway WOS Redeemer",
+            description=(
+                "由 Annaway Studio 維護。\n\n"
+                "・多伺服器與多聯盟管理\n"
+                "・禮品碼自動兌換、持久化佇列及防重複處理\n"
+                "・共用頻道智慧通知及系統監控\n\n"
+                f"[授權]({docs}/LICENSE) · [第三方聲明]({docs}/ANNAWAY_NOTICE.md)"
+            ),
+            color=discord.Color.green(),
+        )
+    else:
+        embed = discord.Embed(
+            title="Annaway｜使用支援",
+            description=(
+                "**Annaway WOS Redeemer**\n"
+                "在伺服器輸入 `/player` 開啟我的玩家中心。\n\n"
+                "**登記角色**\n"
+                "點「登記角色」→「選擇聯盟」→「填寫登記資料」。送出後可到「申請紀錄」查看進度。\n\n"
+                "**查詢兌換進度**\n"
+                "綁定後選擇角色，點「禮品碼紀錄」。若結果不明，請先聯絡管理員，避免重複送出。\n\n"
+                "**管理工具**\n"
+                "`/operations` 營運總覽 · `/gifts` 禮品碼\n"
+                "`/members` 成員管理 · `/settings` 設定\n\n"
+                "需要協助時，請私訊本伺服器管理員，附上操作名稱、時間與錯誤訊息。請勿提供密碼或憑證。"
+            ),
+            color=discord.Color.blue(),
+        )
+    embed.set_footer(text="選單逾時請重新輸入 /settings")
+    return embed
+
+
 class AllianceModal(discord.ui.Modal):
     def __init__(self, title: str, default_name: str = "", default_interval: str = "0", default_kid: str = "", creation: bool = False):
         super().__init__(title=title, timeout=120)
@@ -198,7 +236,7 @@ class Alliance(commands.Cog):
                 return False
 
             embed = discord.Embed(
-                title="Annaway｜" + _("settings_menu", "SETTINGS"),
+                title="Annaway｜" + _("settings_menu", "MENU"),
                 description=f"{_('your_permission_level', 'LABEL').format(level=level_name)}\n"
                             "查看待辦與跨聯盟進度，請選「營運首頁」或使用 /operations。\n"
                             "玩家登記與查詢請使用 /player。",
@@ -286,6 +324,18 @@ class Alliance(commands.Cog):
                 button_count += 1
                 print(f"[DEBUG] 按鈕 {button_count}: {btn_data['label']}, row={row}")
             
+            owner_id, guild_id = interaction.user.id, interaction.guild_id
+
+            async def open_support(click):
+                await self._show_support_menu(click, owner_id, guild_id)
+
+            support = discord.ui.Button(
+                label="使用支援", emoji="❓", style=discord.ButtonStyle.secondary,
+                custom_id="annaway_support:open", row=button_count // 2,
+            )
+            support.callback = open_support
+            view.add_item(support)
+            button_count += 1
             print(f"[DEBUG] 主選單按鈕數量: {button_count}, from_button: {from_button}")
             
             # 調試：檢查 View 中的實際按鈕
@@ -314,6 +364,40 @@ class Alliance(commands.Cog):
                 pass  # 靜默失敗
             return False
 
+    async def _show_support_menu(self, interaction, owner_id, guild_id, action="help"):
+        """Only callbacks bound to the original private settings panel enter here."""
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        if guild_id is None or interaction.guild_id != guild_id or interaction.user.id != owner_id:
+            await send("請在原伺服器使用 `/settings` 開啟自己的選單。", ephemeral=True)
+            return
+        if (not getattr(interaction.user, "roles", None)
+                or not permission_manager.has_permission(interaction.user, "settings_access")):
+            await send("你目前沒有開啟設定的權限，請聯絡伺服器管理員。", ephemeral=True)
+            return
+        if interaction.client.get_cog("Alliance") is not self or interaction.response.is_done():
+            await send("請使用 `/settings` 重新開啟主選單。", ephemeral=True)
+            return
+        if action == "back":
+            await self._show_settings_menu(interaction, from_button=True)
+            return
+
+        about = action == "about"
+        view = discord.ui.View(timeout=600)
+
+        def button(target, label):
+            async def callback(click):
+                await self._show_support_menu(click, owner_id, guild_id, target)
+
+            item = discord.ui.Button(label=label, custom_id="annaway_support:" + target,
+                                     style=discord.ButtonStyle.secondary, row=0)
+            item.callback = callback
+            view.add_item(item)
+
+        button("help" if about else "about", "使用說明" if about else "關於 Annaway")
+        button("back", "返回主選單")
+        await render_private(interaction, embed=_support_embed(about), view=view,
+                             allowed_mentions=discord.AllowedMentions.none())
+
     # GiftOperations owns both local and global intake. One Discord message
     # must not be queued twice when a channel is configured for both purposes.
 
@@ -323,7 +407,8 @@ class Alliance(commands.Cog):
             custom_id = interaction.data.get("custom_id")
             # New roster components own their responses; do not pre-defer them.
             if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:","annaway_setup:",
-                                               "annaway_home:","annaway_portfolio:","annaway_player:","annaway_history:")):
+                                               "annaway_home:","annaway_portfolio:","annaway_player:","annaway_history:",
+                                               "annaway_support:")):
                 return
             
             # 計算 is_global_admin（僅用於按鈕 disabled 狀態）
