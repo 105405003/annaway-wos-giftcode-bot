@@ -49,29 +49,35 @@ class BrandTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def test_support_and_about_are_private_with_notice_access(self):
         support = load_cog("support_operations")
         menu = interaction()
-        await support.SupportOperations(None).show_support_menu(menu)
+        menu.user.roles = [SimpleNamespace(name="Annaway_Manager")]
+        await support.SupportOperations(None).show_support_menu(
+            menu, owner_id=menu.user.id, guild_id=menu.guild_id)
+        self.assertTrue(menu.last["ephemeral"])
         self.assertIn("Annaway", menu.last["embed"].title)
         self.assert_product_copy(menu.last["embed"].description)
         for key, value in self.tw.translations["SUPPORT_OPS"].items():
             with self.subTest(key=key):
                 self.assert_product_copy(value)
 
-        view = menu.last["view"]
         docs = "https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development/"
-        for callback in (view.support_request_button, view.about_project_button):
+        request = menu
+        for action in ("about", "help"):
+            view = request.last["view"]
+            button = next(b for b in view.children if b.custom_id == "annaway_support:" + action)
             request = interaction()
-            await callback(request, None)
+            request.user.roles = menu.user.roles
+            await button.callback(request)
             self.assertTrue(request.last["ephemeral"])
             embed = request.last["embed"]
             self.assertIn("Annaway", embed.title)
             self.assert_product_copy(embed.description)
             links = re.findall(r"https?://[^\s)]+", embed.description)
-            if callback == view.about_project_button:
+            if action == "about":
                 self.assertEqual(links, [docs + "LICENSE", docs + "ANNAWAY_NOTICE.md"])
             else:
                 self.assertEqual(links, [])
-                for action in ("/player", "登記角色", "申請紀錄", "禮品碼紀錄", "/settings", "憑證"):
-                    self.assertIn(action, embed.description)
+                for label in ("/player", "登記角色", "申請紀錄", "禮品碼紀錄", "/settings", "憑證"):
+                    self.assertIn(label, embed.description)
 
     def test_localized_settings_titles(self):
         self.assertEqual(self.tw.get("settings_menu", "SETTINGS"), "設定選單")

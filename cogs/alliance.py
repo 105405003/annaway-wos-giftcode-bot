@@ -278,6 +278,25 @@ class Alliance(commands.Cog):
                 button_count += 1
                 print(f"[DEBUG] 按鈕 {button_count}: {btn_data['label']}, row={row}")
             
+            # This private panel owns its callbacks, including the route back.
+            owner_id, guild_id = interaction.user.id, interaction.guild_id
+
+            async def open_support(click):
+                support = click.client.get_cog("SupportOperations")
+                if support is None:
+                    send = click.followup.send if click.response.is_done() else click.response.send_message
+                    await send("使用支援暫時無法開啟，請稍後再試。", ephemeral=True)
+                    return
+                await support.show_support_menu(click, owner_id=owner_id, guild_id=guild_id)
+
+            support_button = discord.ui.Button(
+                label="使用支援", emoji="❓", style=discord.ButtonStyle.secondary,
+                custom_id="annaway_support:open", row=button_count // 2,
+            )
+            support_button.callback = open_support
+            view.add_item(support_button)
+            button_count += 1
+
             print(f"[DEBUG] 主選單按鈕數量: {button_count}, from_button: {from_button}")
             
             # 調試：檢查 View 中的實際按鈕
@@ -339,6 +358,8 @@ class Alliance(commands.Cog):
     async def on_interaction(self, interaction: discord.Interaction):
         if interaction.type == discord.InteractionType.component:
             custom_id = interaction.data.get("custom_id")
+            if (custom_id or "").startswith("annaway_support:"):
+                return
             # New roster components own their responses; do not pre-defer them.
             if (custom_id or "").startswith(("annaway_member:","annaway_gifts:","annaway_health:","annaway_setup:")):
                 return
