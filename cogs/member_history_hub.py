@@ -31,21 +31,42 @@ def state(value):
         return f"#{n}" if n else "未填／待確認"
     except (ValueError,TypeError,OverflowError):return "未填／待確認"
 
-def name(value):return clean(value,42) if value else "未填"
+def name(value, limit=80):
+    # Keep history cards on one readable line per label. Retain both ends of
+    # long legacy names and visibly indicate any shortening.
+    value=" ".join(str(value or "").split()) or "未填暱稱"
+    if len(value)>limit:
+        tail=limit//3
+        value=value[:limit-tail-1]+"…"+value[-tail:]
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(value))
+
+def card_name(row):
+    side="before" if row["kind"] in {"departed","removed"} else "after"
+    return row[side+"_name"]
+
+def card_title(row):
+    return f"{name(card_name(row),36)}｜{KIND.get(row['kind'],'異動')}"
+
 def furnace(value):return clean(str(value),12) if value not in (None,"",0,"0") else "未知"
 
 def details(row):
     kind=row["kind"]
-    result=[f"{local_time(row['created'])}｜{SOURCE.get(row['source'],'名單異動')}"]
-    result.append(("審核者 " if row["source"] in {"move_review","player_review"} else "操作者 ")+
-                  (f"`{row['actor']}`" if row["actor"] is not None else "未記錄於此聯盟"))
+    result=[f"FID {row['fid']}"]
+    # Nickname is already the card title; only repeat it when extra detail is
+    # needed. Always preserve both sides of a rename in the body.
+    renamed=kind=="edited" and row["before_name"]!=row["after_name"]
+    if not renamed and name(card_name(row),36)!=name(card_name(row)):
+        result.append(f"暱稱：{name(card_name(row))}")
     if kind=="edited":
-        if row["before_name"]!=row["after_name"]:result.append(f"暱稱：{name(row['before_name'])} → {name(row['after_name'])}")
+        if renamed:result.append(f"暱稱：{name(row['before_name'])} → {name(row['after_name'])}")
         if row["before_state"]!=row["after_state"]:result.append(f"州別：{state(row['before_state'])} → {state(row['after_state'])}")
         if row["before_furnace"]!=row["after_furnace"]:result.append(f"熔爐：{furnace(row['before_furnace'])} → {furnace(row['after_furnace'])}")
     else:
         side="after" if kind in {"added","arrived"} else "before"
-        result.append(f"{name(row[side+'_name'])}｜{state(row[side+'_state'])}｜熔爐 {furnace(row[side+'_furnace'])}")
+        result.append(f"州別 {state(row[side+'_state'])}｜熔爐 {furnace(row[side+'_furnace'])}")
+    result.append(f"{local_time(row['created'])}｜{SOURCE.get(row['source'],'名單異動')}")
+    result.append(("審核者 " if row["source"] in {"move_review","player_review"} else "操作者 ")+
+                  (f"`{row['actor']}`" if row["actor"] is not None else "未記錄於此聯盟"))
     return "\n".join(result)[:1024]
 
 def private_origin(i):
@@ -103,7 +124,7 @@ class AuditSession:
             embed.description=f"{period}｜{CATEGORIES[self.category]} · {result['total']} 筆"+(f"\n搜尋：{clean(self.query,45)}" if self.query else "")+(f"\n{message}" if message else "")
             embed.add_field(name="篩選範圍內異動",value=f"新增 {counts.get('added',0)}｜轉入 {counts.get('arrived',0)}｜轉出 {counts.get('departed',0)}\n修改 {counts.get('edited',0)}｜移除 {counts.get('removed',0)}",inline=False)
             for row in result["rows"]:
-                embed.add_field(name=f"{KIND.get(row['kind'],'異動')} · FID {row['fid']}",value=details(row),inline=False)
+                embed.add_field(name=card_title(row),value=details(row),inline=False)
             if not result["rows"]:embed.add_field(name="尚無符合紀錄",value="本功能啟用前的歷史不會被推測或回填。",inline=False)
             v.select("篩選異動類型",[discord.SelectOption(label=label,value=key,default=key==self.category) for key,label in CATEGORIES.items()],"category",0)
             v.button("搜尋","search",1)

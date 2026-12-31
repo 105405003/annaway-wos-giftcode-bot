@@ -153,4 +153,60 @@ class AuditUI(Fixture,unittest.IsolatedAsyncioTestCase):
         select=i.last["view"].children[0]
         self.assertEqual([o.value for o in select.options],["2"])
 
+    async def test_mobile_cards_name_first_and_exact_fid_for_duplicate_names(self):
+        self.store.add(101,1,9223372036854775807,"NewName",4534,actor=8)
+        self.store.add(101,1,556,"NewName",4531,actor=8)
+        i=self.i();await self.ui.AuditSession(i,1).show(i)
+        cards=i.last["embed"].fields[1:]
+        self.assertEqual([c["name"] for c in cards],
+                         ["NewName｜新增","NewName｜新增","NewName｜資料修改"])
+        self.assertEqual([c["value"].splitlines()[0] for c in cards],
+                         ["FID 556","FID 9223372036854775807","FID 100"])
+        self.assertTrue(cards[-1]["value"].startswith("FID 100\n暱稱：Anna → NewName\n州別：#4534 → #4531"))
+        self.assertIn("操作者 `8`",cards[-1]["value"])
+        self.assertIn("熔爐 未知",cards[0]["value"])
+        self.assertTrue(i.last["ephemeral"])
+
+    async def test_mobile_cards_long_and_blank_legacy_names_remain_readable(self):
+        names=["🧊"*65+"-END", " "*8, "old\nlegacy"]
+        with sqlite3.connect("db/users.sqlite") as c:
+            c.executemany("""INSERT INTO annaway_roster_audit
+                (created,guild_id,alliance_id,fid,kind,source,before_name,before_state)
+                VALUES(strftime('%s','now'),101,1,?,'removed','member_remove',?,'4534')""",
+                [(700+j,n) for j,n in enumerate(names)])
+        i=self.i();await self.ui.AuditSession(i,1).show(i)
+        cards={c["value"].splitlines()[0]:c for c in i.last["embed"].fields[1:]}
+        long=cards["FID 700"]
+        self.assertIn("…",long["name"])
+        self.assertTrue(long["name"].endswith("-END｜移除"))
+        self.assertIn(names[0],long["value"])
+        self.assertEqual(cards["FID 701"]["name"],"未填暱稱｜移除")
+        self.assertEqual(cards["FID 702"]["name"],"old legacy｜移除")
+        for c in cards.values():
+            for key,limit in (("name",256),("value",1024)):
+                self.assertLessEqual(len(c[key].encode("utf-16-le"))//2,limit)
+
+    async def test_mobile_transfer_historical_names_stay_on_local_side(self):
+        self.store.register(202,3,100,"Destination only",5001,actor=12)
+        rid=self.store.pending_requests(101)[0]["id"]
+        self.store.review_request(101,rid,actor=8)
+        self.store.review_request(202,rid,actor=9)
+        views=[]
+        for guild,aid,title,local,foreign in (
+                (101,1,"NewName｜轉出","審核者 `8`","Destination only"),
+                (202,3,"Destination only｜轉入","審核者 `9`","NewName")):
+            i=self.i(guild=guild)
+            await self.ui.AuditSession(i,aid).show(i)
+            views.append(i.last)
+            card=i.last["embed"].fields[1]
+            self.assertEqual(card["name"],title)
+            self.assertEqual(card["value"].splitlines()[0],"FID 100")
+            self.assertIn(local,card["value"])
+            self.assertNotIn(foreign,str(card))
+            self.assertTrue(i.last["ephemeral"])
+        before={p.name:p.read_bytes() for p in Path("db").glob("*.sqlite")}
+        for last,guild in zip(views,(101,202)):
+            await last["view"].action(self.i(guild=guild),"refresh")
+        self.assertEqual(before,{p.name:p.read_bytes() for p in Path("db").glob("*.sqlite")})
+
 if __name__=="__main__":unittest.main()
