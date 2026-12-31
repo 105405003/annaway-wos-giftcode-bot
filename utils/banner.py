@@ -16,7 +16,7 @@ ANNAWAY_BANNER = r"""
  / ___ |/ / / / / / / /_/ /| |/ |/ / /_/ / /_/ / 
 /_/  |_/_/ /_/_/ /_/\__,_/ |__/|__/\__,_/\__, /  
                                         /____/   
-    WOS Giftcode Redemption Bot
+    WOS Redeemer
 """
 
 
@@ -32,7 +32,7 @@ def print_startup_banner(version: Optional[str] = None):
     print("=" * 60)
     
     # 建立資訊行
-    info_line = "  [Annaway WOS Giftcode Bot]"
+    info_line = "  [Annaway WOS Redeemer]"
     
     if version:
         info_line += f" v{version}"
@@ -60,7 +60,7 @@ def print_shutdown_banner():
     顯示關閉橫幅
     """
     print("\n" + "=" * 60)
-    print("  [Annaway WOS Giftcode Bot] Shutting down...")
+    print("  [Annaway WOS Redeemer] Shutting down...")
     shutdown_time = datetime.utcnow().isoformat(timespec='seconds') + 'Z'
     print(f"  Stopped at {shutdown_time}")
     print("=" * 60 + "\n")

@@ -1,8 +1,7 @@
 import discord
 from discord.ext import commands
-from discord import app_commands
 import sqlite3
-from i18n_manager import i18n, _
+from i18n_manager import _
 
 class GNCommands(commands.Cog):
     def __init__(self, bot):
@@ -31,39 +30,21 @@ class GNCommands(commands.Cog):
                     auto_result = cursor.fetchone()
                     auto_value = auto_result[0] if auto_result else 1
                     
-                    # State-aware redemption no longer initializes CAPTCHA/OCR.
                     gift_operations_cog = self.bot.get_cog("GiftOperations")
                     core_status = "✅" if gift_operations_cog else "❌"
-                    core_details = ("新版禮品碼兌換核心已載入（尚未驗證官方 API）" if gift_operations_cog
-                                    else _("gift_operations_cog_not_found", "BOT_STATUS"))
+                    core_details = _("gift_operations_loaded" if gift_operations_cog else "gift_operations_cog_not_found", "BOT_STATUS")
+                    notifications = _("active" if auto_value == 1 else "inactive", "BOT_STATUS")
 
                     status_embed = discord.Embed(
                         title=_('bot_successfully_activated', 'BOT_STATUS'),
                         description=(
-                            f"{_('status_separator', 'BOT_STATUS')}\n"
-                            f"**{_('system_status', 'BOT_STATUS')}**\n"
                             f"✅ {_('bot_online_operational', 'BOT_STATUS')}\n"
                             f"✅ {_('database_connections_established', 'BOT_STATUS')}\n"
-                            f"✅ {_('command_systems_initialized', 'BOT_STATUS')}\n"
-                            f"{'✅' if auto_value == 1 else '❌'} {_('alliance_control_messages', 'BOT_STATUS')}\n"
                             f"{core_status} {core_details}\n"
-                            f"{_('status_separator', 'BOT_STATUS')}\n"
+                            f"🔔 {_('alliance_control_messages', 'BOT_STATUS')}｜{notifications}"
                         ),
-                        color=discord.Color.green()
+                        color=discord.Color.green() if gift_operations_cog else discord.Color.orange()
                     )
-
-                    status_embed.add_field(
-                        name="Annaway WOS Bot",
-                        value=(
-                            f"**Bot Version:** Annaway Custom Fork\n"
-                            f"**Maintained by:** Annaway Studio\n"
-                            f"**Multi-Guild Support:** Enabled\n"
-                            f"{_('status_separator', 'BOT_STATUS')}"
-                        ),
-                        inline=False
-                    )
-
-                    status_embed.set_footer(text=_('thanks_for_using_bot', 'BOT_STATUS'))
 
                     await admin_user.send(embed=status_embed)
 

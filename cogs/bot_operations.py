@@ -965,7 +965,7 @@ class BotOperations(commands.Cog):
             try:
                 # Permission already checked above (admin_only_ids)
                 await interaction.response.send_message(
-                    "❌ Update checking is disabled in this fork.", 
+                    "Annaway WOS Redeemer 不提供 Discord 內的更新檢查。",
                     ephemeral=True
                 )
                 return

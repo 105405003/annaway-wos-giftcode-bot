@@ -49,7 +49,7 @@ MENU = {
     "manage_gift_codes_rewards": "管理禮品碼和獎勵",
     "alliance_history": "聯盟歷史",
     "view_alliance_changes_history": "查看聯盟變化和歷史",
-    "support_operations": "支援操作",
+    "support_operations": "Annaway｜使用支援",
     "access_support_features": "存取支援功能",
     "separator": "━━━━━━━━━━━━━━━━━━━━━━",
     "other_features": "其他功能",
@@ -256,31 +256,54 @@ OTHER_FEATURES = {
     "error_occurred_try_again": "發生錯誤，請再試一次"
 }
 
+# 管理員啟動私訊
+BOT_STATUS = {
+    "bot_successfully_activated": "Annaway WOS Redeemer 已上線",
+    "bot_online_operational": "Discord 已連線",
+    "database_connections_established": "設定資料庫可讀取",
+    "alliance_control_messages": "聯盟通知",
+    "gift_operations_loaded": "禮品碼核心已載入（尚未驗證官方 API）",
+    "gift_operations_cog_not_found": "禮品碼核心未載入，請檢查啟動紀錄",
+    "members": "成員",
+    "server_id": "伺服器 ID",
+    "channel": "通知頻道",
+    "auto_check": "自動檢查間隔",
+    "minutes": "分鐘",
+    "no_auto_check": "未啟用自動檢查",
+    "gift_system": "自動兌換",
+    "active": "已開啟",
+    "inactive": "已關閉",
+    "gift_channel": "收碼頻道",
+    "alliance_information_page": "聯盟設定｜第 {page}／{total} 頁",
+    "alliance_information": "聯盟設定",
+    "no_alliances_registered": "尚未登記聯盟。",
+}
+
 # 支援操作詳細翻譯
 SUPPORT_OPS = {
-    "support_operations": "支援操作",
+    "support_operations": "Annaway｜使用支援",
     "please_select_operation": "請選擇操作：",
     "available_operations": "可用操作",
     "separator": "━━━━━━━━━━━━━━━━━━━━━━",
     "request_support": "請求支援",
     "get_help_support": "取得協助和支援",
-    "about_project": "關於專案",
-    "project_information": "專案資訊",
+    "about_project": "關於 Annaway",
+    "project_information": "功能、授權與第三方聲明",
     "bot_support_information": "機器人支援資訊",
-    "support_description": "如果您需要協助或有任何問題，請隨時在我們的Discord上詢問",
+    "support_description": "需要協助時，請聯絡此機器人的管理員。",
     "additional_resources": "其他資源：",
     "github_repository": "GitHub儲存庫：",
     "issues_bug_reports": "問題與錯誤回報：",
-    "bot_description": "此機器人為開源專案，由WOSLand社群維護。您可以透過我們的Discord或GitHub儲存庫回報錯誤、請求功能或貢獻專案。",
+    "bot_description": "Annaway WOS Redeemer 協助管理多個聯盟的成員、禮品碼與兌換進度。",
     "technical_support": "如需技術支援，請確保提供您問題的詳細資訊。",
-    "about_whiteout_project": "關於WOSLand專案",
-    "open_source_bot": "開源機器人",
-    "open_source_description": "這是WOSLand的開源Discord機器人。此專案由社群推動，任何人都可以免費使用。",
+    "about_whiteout_project": "關於 Annaway WOS Redeemer",
+    "open_source_bot": "專案資訊",
+    "open_source_description": "Annaway WOS Redeemer 的使用條件請參閱授權與第三方聲明。",
     "features": "功能",
     "feature_list": "• 聯盟成員管理\n• 禮品碼操作\n• 自動成員追蹤\n• 及更多...",
     "contributing": "貢獻",
     "contributing_description": "歡迎貢獻！請查看我們的GitHub儲存庫以回報問題、建議功能或提交pull request。",
-    "made_with_love": "由WOSLand機器人團隊用心製作。"
+    "made_with_love": "由 Annaway Studio 維護。"
 }
 
 # 命令描述相關

@@ -1,6 +1,6 @@
-# Annaway WOS Gift Code Bot
+# Annaway WOS Redeemer
 
-A customized fork of the Whiteout Survival Discord Bot for Annaway Studio, featuring multi-guild support and simple role-based permissions.
+Manage gift codes and alliance members across Discord servers with role-based permissions.
 
 ## ✨ Key Features
 
@@ -311,12 +311,7 @@ For detailed licensing information, see:
 
 ## 🤝 Support
 
-For issues or questions about this Annaway fork, please open an issue on GitHub.
-
-Original project: https://github.com/105405003/annaway-wos-giftcode-bot
-
----
-
-**Note:** This is a private fork maintained for Annaway Studio. It has been significantly modified from the original project to support multiple guilds and simplified permissions.
+For help with Annaway WOS Redeemer, contact your bot administrator or open an
+[Annaway issue](https://github.com/105405003/annaway-wos-giftcode-bot/issues).
 
 

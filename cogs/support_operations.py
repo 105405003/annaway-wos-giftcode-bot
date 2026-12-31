@@ -1,6 +1,8 @@
 import discord
 from discord.ext import commands
-from i18n_manager import i18n, _
+from i18n_manager import _
+
+PROJECT_DOCS = "https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development"
 
 class SupportOperations(commands.Cog):
     def __init__(self, bot):
@@ -39,7 +41,7 @@ class SupportOperations(commands.Cog):
                 "・`/gifts`：禮品碼總覽、成員診斷與持久化任務\n"
                 "・`/members`：聯盟成員管理\n"
                 "・`/settings`：聯盟與機器人設定\n\n"
-                "[Annaway 專案及說明](https://github.com/105405003/annaway-wos-giftcode-bot)"
+                f"[Annaway 使用說明]({PROJECT_DOCS}/README.md)"
             ),
             color=discord.Color.blue()
         )
@@ -69,13 +71,13 @@ class SupportView(discord.ui.View):
         about_embed = discord.Embed(
             title="關於 Annaway WOS Redeemer",
             description=(
-                "Annaway Studio 維護的自訂版本。\n\n"
+                "由 Annaway Studio 維護。\n\n"
                 "・多伺服器與多聯盟管理\n"
                 "・禮品碼自動兌換、持久化佇列及防重複處理\n"
                 "・共用頻道智慧通知及系統監控\n\n"
-                "[專案文件](https://github.com/105405003/annaway-wos-giftcode-bot) · "
-                "[授權](https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development/LICENSE) · "
-                "[第三方聲明](https://github.com/105405003/annaway-wos-giftcode-bot/blob/annaway-v2-development/ANNAWAY_NOTICE.md)"
+                f"[使用說明]({PROJECT_DOCS}/README.md) · "
+                f"[授權]({PROJECT_DOCS}/LICENSE) · "
+                f"[第三方聲明]({PROJECT_DOCS}/ANNAWAY_NOTICE.md)"
             ),
             color=discord.Color.green()
         )

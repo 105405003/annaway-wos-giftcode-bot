@@ -1,7 +1,5 @@
 #!/bin/sh
 
-echo "[WSDB] For more information please see https://github.com/whiteout-project/bot"
-
 cd /app
 
 if [ ! -n "${DISCORD_BOT_TOKEN}" ]; then

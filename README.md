@@ -1,18 +1,15 @@
-# Annaway WOS Gift Code Bot
+# Annaway WOS Redeemer
 
-> **Note:** This is a customized fork of the Whiteout Survival Discord Bot for Annaway Studio.
-> 
-> **See [README_ANNAWAY.md](README_ANNAWAY.md) for complete setup instructions and documentation.**
+在 Discord 管理《寒霜啟示錄》的聯盟成員、禮品碼與兌換進度。由 Annaway Studio 維護。
 
-## What's Different in This Fork?
+## 在 Discord 開始使用
 
-This version has been significantly refactored for Annaway Studio with:
+- `/player`　登記角色、查看申請進度與自己的兌換紀錄。
+- `/operations`　查看多個聯盟的禮品碼進度與優先處理建議。
+- `/gifts`　查看單一禮品碼的兌換結果與待確認名單。
+- `/members`　搜尋成員、確認州別或管理名單。
 
-1. **Multi-Guild Support** - One bot instance can serve multiple Discord servers with complete data isolation
-2. **Simplified Permissions** - Role-based system using `Annaway_Admin` and `Annaway_Manager` roles
-3. **No Auto-Update** - Self-contained codebase that doesn't auto-update from remote sources
-4. **Clean Structure** - Removed packaging/deployment scripts from the original project
-5. **Annaway Branding** - Neutral branding without original project promotion
+管理功能依伺服器與聯盟權限開放。需要協助時，請聯絡機器人管理員，勿在公開頻道張貼成員名單或憑證。
 
 ## Quick Start
 
@@ -88,18 +85,13 @@ If you're upgrading from the original bot:
 3. Create required Discord roles: `Annaway_Admin`, `Annaway_Manager`
 4. Verify guild isolation: Test in multiple servers
 
-## Original Project
+## License and attribution
 
-This fork is based on: https://github.com/105405003/annaway-wos-giftcode-bot
-
-The original project is maintained by the Whiteout Survival community. This Annaway fork is independently maintained with significant architectural changes for multi-guild support.
-
-## License
-
-See [LICENSE](LICENSE) file. This project retains the original license and attribution as required by the license terms.
+Annaway WOS Redeemer is a modified derivative maintained by Annaway Studio.
+See the [original project and author credits](ANNAWAY_NOTICE.md) and [license terms](LICENSE).
 
 ---
 
 **Maintained by Annaway Studio**
 
-For issues with this fork, please open a GitHub issue.
+For issues with Annaway WOS Redeemer, please open a GitHub issue.
