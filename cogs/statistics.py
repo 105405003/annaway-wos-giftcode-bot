@@ -6,6 +6,8 @@ from datetime import datetime
 from collections import defaultdict
 import io
 from i18n_manager import i18n, _
+from utils.alliance_permissions import explicit_scope
+from contextlib import closing
 from utils.permissions import check_permission
 
 class Statistics(commands.Cog):
@@ -38,110 +40,27 @@ class Statistics(commands.Cog):
         }
     
     async def get_admin_alliances(self, user_id: int, guild_id: int):
-        """獲取用戶有權限的聯盟列表"""
-        try:
-            # ✨ HOTFIX: 支援 Manager 角色（Discord 身分組驅動）
-            guild = self.bot.get_guild(guild_id)
-            if guild:
-                member = guild.get_member(user_id)
-                if member:
-                    has_manager_role = discord.utils.get(member.roles, name="Annaway_Manager") is not None
-                    has_admin_role = discord.utils.get(member.roles, name="Annaway_Admin") is not None
-                    
-                    print(f"[statistics.get_admin_alliances] 用戶: {member.display_name}")
-                    print(f"[statistics.get_admin_alliances] Manager: {has_manager_role}, Admin: {has_admin_role}")
-                    
-                    if has_manager_role or has_admin_role:
-                        self.c_alliance.execute(
-                            "SELECT alliance_id, name FROM alliance_list WHERE discord_server_id = ? ORDER BY name",
-                            (guild_id,)
-                        )
-                        alliances = self.c_alliance.fetchall()
-                        print(f"[statistics.get_admin_alliances] 找到 {len(alliances)} 個聯盟")
-                        
-                        is_global = has_admin_role
-                        special_alliances = []
-                        
-                        if has_manager_role and not has_admin_role:
-                            with sqlite3.connect('db/settings.sqlite') as settings_db:
-                                settings_cursor = settings_db.cursor()
-                                settings_cursor.execute(
-                                    "SELECT alliances_id FROM adminserver WHERE admin = ?",
-                                    (user_id,)
-                                )
-                                special_ids = [row[0] for row in settings_cursor.fetchall()]
-                                if special_ids:
-                                    placeholders = ','.join('?' * len(special_ids))
-                                    self.c_alliance.execute(
-                                        f"SELECT alliance_id, name FROM alliance_list WHERE alliance_id IN ({placeholders}) AND discord_server_id = ? ORDER BY name",
-                                        special_ids + [guild_id]
-                                    )
-                                    special_alliances = self.c_alliance.fetchall()
-                        
-                        if has_manager_role and not has_admin_role and special_alliances:
-                            return special_alliances, special_alliances, False
-                        else:
-                            return alliances, special_alliances, is_global
-            
-            # 舊邏輯（資料庫驅動）
-            with sqlite3.connect('db/settings.sqlite') as settings_db:
-                cursor = settings_db.cursor()
-                cursor.execute("SELECT is_initial FROM admin WHERE id = ?", (user_id,))
-                admin_result = cursor.fetchone()
-                
-                if not admin_result:
-                    print(f"[statistics.get_admin_alliances] User {user_id} 沒有在 admin 表中，也沒有 Discord 角色")
-                    return [], [], False
-                    
-                is_initial = admin_result[0]
-                
-            if is_initial == 1:
-                # ✨ A1 FIX: 全域管理員也只能看到當前 guild 的聯盟
-                self.c_alliance.execute(
-                    "SELECT alliance_id, name FROM alliance_list WHERE discord_server_id = ? ORDER BY name",
-                    (guild_id,)
-                )
-                alliances = self.c_alliance.fetchall()
-                return alliances, [], True
-            
-            # 非全域管理員
-            server_alliances = []
-            special_alliances = []
-            
-            self.c_alliance.execute("""
-                SELECT DISTINCT alliance_id, name 
-                FROM alliance_list 
-                WHERE discord_server_id = ?
-                ORDER BY name
-            """, (guild_id,))
-            server_alliances = self.c_alliance.fetchall()
-            
-            with sqlite3.connect('db/settings.sqlite') as settings_db:
-                cursor = settings_db.cursor()
-                cursor.execute("""
-                    SELECT alliances_id 
-                    FROM adminserver 
-                    WHERE admin = ?
-                """, (user_id,))
-                special_alliance_ids = cursor.fetchall()
-                
-            if special_alliance_ids:
-                placeholders = ','.join('?' * len(special_alliance_ids))
-                self.c_alliance.execute(f"""
-                    SELECT DISTINCT alliance_id, name
-                    FROM alliance_list
-                    WHERE alliance_id IN ({placeholders})
-                    ORDER BY name
-                """, [aid[0] for aid in special_alliance_ids])
-                special_alliances = self.c_alliance.fetchall()
-            
-            all_alliances = list({(aid, name) for aid, name in (server_alliances + special_alliances)})
-            return all_alliances, special_alliances, False
-                
-        except Exception as e:
-            print(f"Error getting admin alliances: {e}")
+        """Return only permitted alliances in the current server."""
+        if guild_id is None:
             return [], [], False
-    
+        try:
+            guild = self.bot.get_guild(guild_id)
+            member = guild.get_member(user_id) if guild else None
+            roles = {role.name for role in member.roles} if member else set()
+            with closing(sqlite3.connect("file:db/settings.sqlite?mode=ro", uri=True, timeout=2)) as settings:
+                row = settings.execute("SELECT is_initial FROM admin WHERE id=?", (user_id,)).fetchone()
+                privileged = "Annaway_Admin" in roles or bool(row and row[0] == 1)
+                if not privileged and "Annaway_Manager" not in roles and row is None:
+                    return [], [], False
+                scope = None if privileged else explicit_scope(settings, user_id)
+            with closing(sqlite3.connect("file:db/alliance.sqlite?mode=ro", uri=True, timeout=2)) as db:
+                rows = db.execute("SELECT alliance_id,name FROM alliance_list WHERE discord_server_id=? ORDER BY name",
+                                  (guild_id,)).fetchall()
+            visible = [row for row in rows if scope is None or row[0] in scope]
+            return visible, visible if scope is not None else [], privileged
+        except sqlite3.Error:
+            return [], [], False
+
     async def show_statistics_menu(self, interaction: discord.Interaction):
         """顯示統計選單"""
         try:
@@ -188,13 +107,7 @@ class Statistics(commands.Cog):
     async def show_alliance_statistics(self, interaction: discord.Interaction):
         """顯示聯盟成員統計"""
         try:
-            # 獲取所有聯盟及其成員數
-            self.c_alliance.execute("""
-                SELECT al.alliance_id, al.name
-                FROM alliance_list al
-                ORDER BY al.name
-            """)
-            alliances = self.c_alliance.fetchall()
+            alliances, _, _ = await self.get_admin_alliances(interaction.user.id, interaction.guild_id)
             
             if not alliances:
                 await interaction.response.send_message(
@@ -341,51 +254,41 @@ class Statistics(commands.Cog):
     async def show_changes_statistics(self, interaction: discord.Interaction):
         """顯示變更統計"""
         try:
-            # 獲取最近的變更統計
-            self.c_changes.execute("""
-                SELECT COUNT(*) FROM nickname_changes 
-                WHERE date(change_date) >= date('now', '-30 days')
-            """)
-            nickname_changes = self.c_changes.fetchone()[0]
-            
-            self.c_changes.execute("""
-                SELECT COUNT(*) FROM furnace_changes 
-                WHERE date(change_date) >= date('now', '-30 days')
-            """)
-            furnace_changes = self.c_changes.fetchone()[0]
-            
-            # 獲取最活躍的成員（變更次數最多）
-            # 先獲取所有變更的 fid
-            self.c_changes.execute("""
-                SELECT fid, COUNT(*) as changes
-                FROM (
-                    SELECT fid FROM nickname_changes 
-                    WHERE date(change_date) >= date('now', '-30 days')
+            alliances, _, _ = await self.get_admin_alliances(interaction.user.id, interaction.guild_id)
+            if not alliances:
+                await interaction.response.send_message("ℹ️ 目前沒有可查看的聯盟。", ephemeral=True)
+                return
+            ids = [str(aid) for aid, _name in alliances]
+            placeholders = ",".join("?" for _ in ids)
+            # Legacy change rows have no historical guild/roster snapshot.
+            # Limit the report to members currently in the authorized roster.
+            with closing(sqlite3.connect("file:db/changes.sqlite?mode=ro", uri=True, timeout=2)) as changes:
+                changes.execute("ATTACH DATABASE ? AS roster", ("file:db/users.sqlite?mode=ro",))
+                scoped = f"""WITH scoped AS (
+                    SELECT fid,nickname FROM roster.users WHERE CAST(alliance AS TEXT) IN ({placeholders})
+                ), events AS (
+                    SELECT fid,'nickname' AS kind FROM nickname_changes WHERE date(change_date) >= date('now','-30 days')
                     UNION ALL
-                    SELECT fid FROM furnace_changes 
-                    WHERE date(change_date) >= date('now', '-30 days')
-                ) as all_changes
-                GROUP BY fid
-                ORDER BY changes DESC
-                LIMIT 10
-            """)
-            fid_changes = self.c_changes.fetchall()
-            
-            # 然後從 users 資料庫獲取暱稱
-            top_changers = []
-            for fid, changes in fid_changes:
-                self.c_users.execute("SELECT nickname FROM users WHERE fid = ?", (fid,))
-                result = self.c_users.fetchone()
-                nickname = result[0] if result else f"Unknown ({fid})"
-                top_changers.append((nickname, fid, changes))
-            
+                    SELECT fid,'furnace' AS kind FROM furnace_changes WHERE date(change_date) >= date('now','-30 days')
+                )"""
+                counts = dict(changes.execute(scoped + """
+                    SELECT kind,COUNT(*) FROM events JOIN scoped USING(fid) GROUP BY kind
+                """, ids))
+                nickname_changes = counts.get("nickname", 0)
+                furnace_changes = counts.get("furnace", 0)
+                top_changers = changes.execute(scoped + """
+                    SELECT COALESCE(scoped.nickname,'未知'),fid,COUNT(*) AS n
+                    FROM events JOIN scoped USING(fid) GROUP BY fid
+                    ORDER BY n DESC,fid LIMIT 10
+                """, ids).fetchall()
+
             top_list = "\n".join([
                 f"{idx}. **{name}** (FID: `{fid}`) - {count} 次變更"
                 for idx, (name, fid, count) in enumerate(top_changers, 1)
             ]) if top_changers else "無資料"
             
             embed = discord.Embed(
-                title="📉 變更統計（最近30天）",
+                title="📉 變更統計（最近30天・目前授權名單）",
                 description=(
                     f"**統計總覽**\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -413,6 +316,10 @@ class Statistics(commands.Cog):
     async def generate_furnace_distribution_for_alliance(self, interaction, alliance_id):
         """生成特定聯盟的熔爐等級分佈"""
         try:
+            alliances, _, _ = await self.get_admin_alliances(interaction.user.id, interaction.guild_id)
+            if alliance_id not in {aid for aid, _ in alliances}:
+                await interaction.response.send_message("聯盟已不在可管理範圍，請重新開啟選單。", ephemeral=True)
+                return
             # 獲取聯盟名稱（驗證 guild）
             guild_id = interaction.guild.id if interaction.guild else -1
             self.c_alliance.execute(
@@ -504,6 +411,10 @@ class Statistics(commands.Cog):
     async def generate_alliance_detail_report(self, interaction, alliance_id):
         """生成詳細聯盟報表"""
         try:
+            alliances, _, _ = await self.get_admin_alliances(interaction.user.id, interaction.guild_id)
+            if alliance_id not in {aid for aid, _ in alliances}:
+                await interaction.response.send_message("聯盟已不在可管理範圍，請重新開啟選單。", ephemeral=True)
+                return
             # 獲取聯盟名稱（驗證 guild）
             guild_id = interaction.guild.id if interaction.guild else -1
             self.c_alliance.execute(

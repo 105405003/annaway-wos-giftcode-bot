@@ -9,6 +9,7 @@ import discord
 
 from utils.member_management_v2 import MemberStore, RosterError, filtered_members, page_slice, state_valid
 from utils.permissions import has_annaway_role, has_admin_role
+from utils.alliance_permissions import explicit_scope
 from utils.player_portal import PlayerStore
 
 log = logging.getLogger(__name__)
@@ -60,8 +61,7 @@ def permission_scope(interaction, owner=None, guild=None):
             return None
         if not has_annaway_role(interaction.user):
             raise RosterError("需要 Annaway 管理員或 Manager 權限。")
-        restricted = conn.execute("SELECT alliances_id FROM adminserver WHERE admin=?", (interaction.user.id,)).fetchall()
-        return {int(r[0]) for r in restricted} if restricted else None
+        return explicit_scope(conn, interaction.user.id)
 
 
 class HubSession:

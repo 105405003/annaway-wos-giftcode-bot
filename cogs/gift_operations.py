@@ -25,6 +25,7 @@ from .gift_operationsapi import GiftCodeAPI
 from collections import deque
 from i18n_manager import i18n, _
 from utils.permissions import requires_annaway_role, check_permission, check_guild_context
+from utils.alliance_permissions import explicit_scope
 from utils.wos_api_headers import wos_giftcode_api_post_headers
 from utils.gift_redemption_v2 import (SUCCESS_STATUSES, INVALID_CODE_STATUSES, RETRYABLE_STATUSES, normalize_state, classify_response, retry_after_seconds, fill_missing_member_states)
 from contextlib import closing
@@ -1900,112 +1901,35 @@ class GiftOperations(commands.Cog):
         return self.settings_cursor.fetchone()
 
     async def get_alliance_names(self, user_id, is_global=False, guild_id=None):
-        """
-        Get alliance names for a user.
-        
-        Args:
-            user_id: Discord user ID
-            is_global: If True, return all alliances (admin only). Otherwise filter by guild.
-            guild_id: Guild ID for filtering (required if not is_global)
-        """
-        # ALWAYS filter by guild_id to maintain guild isolation
-        # Even global admins should only see current guild's alliances
+        """Use the same current-guild scope for legacy alliance-name selectors."""
         if guild_id is None:
             return []
-        
-        if is_global:
-            # Global admins see all alliances in THIS guild only
-            self.alliance_cursor.execute("""
-                SELECT name FROM alliance_list
-                WHERE discord_server_id = ?
-            """, (guild_id,))
-            return [row[0] for row in self.alliance_cursor.fetchall()]
-        else:
-            # Non-global admins: check adminserver for specific alliance assignments
-            self.settings_cursor.execute("""
-                SELECT alliances_id FROM adminserver WHERE admin = ?
-            """, (user_id,))
-            alliance_ids = [row[0] for row in self.settings_cursor.fetchall()]
-            
-            if alliance_ids:
-                placeholders = ','.join('?' * len(alliance_ids))
-                # Filter by both alliance_id AND guild_id
-                self.alliance_cursor.execute(f"""
-                    SELECT name FROM alliance_list 
-                    WHERE alliance_id IN ({placeholders})
-                    AND discord_server_id = ?
-                """, alliance_ids + [guild_id])
-                return [row[0] for row in self.alliance_cursor.fetchall()]
-            
-            # If no special alliances assigned, return all from this guild
-            self.alliance_cursor.execute("""
-                SELECT name FROM alliance_list
-                WHERE discord_server_id = ?
-            """, (guild_id,))
-            return [row[0] for row in self.alliance_cursor.fetchall()]
+        scope = None if is_global else explicit_scope(self.settings_cursor, user_id)
+        self.alliance_cursor.execute(
+            "SELECT alliance_id,name FROM alliance_list WHERE discord_server_id=? ORDER BY name",
+            (guild_id,),
+        )
+        return [name for aid, name in self.alliance_cursor.fetchall()
+                if scope is None or aid in scope]
 
     async def get_available_alliances(self, interaction: discord.Interaction):
-        """
-        Get alliances available to the user in the current guild context.
-        
-        Args:
-            interaction: Discord interaction containing guild context
-            
-        Returns:
-            List of (alliance_id, name) tuples for current guild
-        """
-        user_id = interaction.user.id
+        """No union with the whole server for explicitly restricted Managers."""
         guild_id = interaction.guild_id if interaction.guild else None
-        
-        # Require guild context for safety
-        if not guild_id:
+        if guild_id is None:
             return []
-
-        admin_info = await self.get_admin_info(user_id)
+        admin_info = await self.get_admin_info(interaction.user.id)
         if not admin_info:
             return []
-
-        is_global = admin_info[1] == 1
-
-        if is_global:
-            # Even global admins should only see current guild's alliances
-            # This maintains proper multi-guild isolation
-            self.alliance_cursor.execute("""
-                SELECT alliance_id, name FROM alliance_list
-                WHERE discord_server_id = ?
-            """, (guild_id,))
-            return self.alliance_cursor.fetchall()
-
-        # Non-global users: show alliances from current guild only
-        if guild_id:
-            self.alliance_cursor.execute("""
-                SELECT DISTINCT alliance_id, name 
-                FROM alliance_list 
-                WHERE discord_server_id = ?
-            """, (guild_id,))
-            guild_alliances = self.alliance_cursor.fetchall()
-
-            self.settings_cursor.execute("""
-                SELECT alliances_id FROM adminserver WHERE admin = ?
-            """, (user_id,))
-            special_alliance_ids = [row[0] for row in self.settings_cursor.fetchall()]
-
-            if special_alliance_ids:
-                placeholders = ','.join('?' * len(special_alliance_ids))
-                # Filter by both alliance_id AND guild_id to prevent cross-guild leaks
-                self.alliance_cursor.execute(f"""
-                    SELECT alliance_id, name FROM alliance_list 
-                    WHERE alliance_id IN ({placeholders})
-                    AND discord_server_id = ?
-                """, special_alliance_ids + [guild_id])
-                special_alliances = self.alliance_cursor.fetchall()
-            else:
-                special_alliances = []
-
-            all_alliances = list(set(guild_alliances + special_alliances))
-            return all_alliances
-
-        return []
+        privileged = admin_info[1] == 1 or any(
+            role.name == "Annaway_Admin" for role in getattr(interaction.user, "roles", ())
+        )
+        scope = None if privileged else explicit_scope(self.settings_cursor, interaction.user.id)
+        self.alliance_cursor.execute(
+            "SELECT alliance_id,name FROM alliance_list WHERE discord_server_id=? ORDER BY name",
+            (guild_id,),
+        )
+        return [(aid, name) for aid, name in self.alliance_cursor.fetchall()
+                if scope is None or aid in scope]
 
     async def setup_gift_channel(self, interaction: discord.Interaction):
         admin_info = await self.get_admin_info(interaction.user.id)

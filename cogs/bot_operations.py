@@ -8,6 +8,7 @@ import requests
 from .alliance_member_operations import AllianceSelectView
 from i18n_manager import i18n, _
 from utils.permissions import check_permission
+from utils.alliance_permissions import explicit_scope, revoke_alliance_grants
 
 class BotOperations(commands.Cog):
     def __init__(self, bot, conn):
@@ -565,7 +566,14 @@ class BotOperations(commands.Cog):
 
                                 async def confirm_callback(button_interaction: discord.Interaction):
                                     try:
-                                        self.settings_cursor.execute("DELETE FROM adminserver WHERE admin = ?", (selected_admin_id,))
+                                        if not await check_permission(button_interaction, admin_only=True):
+                                            return
+                                        # Removing a DB admin must not erase a Manager's explicit
+                                        # restrictions while their Discord role may still be present.
+                                        if explicit_scope(self.settings_db, selected_admin_id) is not None:
+                                            await button_interaction.response.send_message(
+                                                "此帳號有明確聯盟限制；為避免擴大權限，請先由管理員處理 Discord 身分組與授權。", ephemeral=True)
+                                            return
                                         self.settings_cursor.execute("DELETE FROM admin WHERE id = ?", (selected_admin_id,))
                                         self.settings_db.commit()
 
@@ -760,7 +768,9 @@ class BotOperations(commands.Cog):
                                 async def confirm_callback(confirm_interaction: discord.Interaction):
                                     try:
                                         success = await self.confirm_permission_removal(int(admin_id), int(alliance_id), confirm_interaction)
-                                        
+                                        if confirm_interaction.response.is_done():
+                                            return
+
                                         if success:
                                             success_embed = discord.Embed(
                                                 title="✅ Permission Removed",
@@ -1167,13 +1177,16 @@ class BotOperations(commands.Cog):
 
     async def confirm_permission_removal(self, admin_id: int, alliance_id: int, confirm_interaction: discord.Interaction):
         try:
-            self.settings_cursor.execute("""
-                DELETE FROM adminserver 
-                WHERE admin = ? AND alliances_id = ?
-            """, (admin_id, alliance_id))
-            self.settings_db.commit()
-            return True
-        except Exception as e:
+            if not await check_permission(confirm_interaction, admin_only=True):
+                return False
+            if confirm_interaction.guild is None:
+                return False
+            self.c_alliance.execute("SELECT 1 FROM alliance_list WHERE alliance_id=? AND discord_server_id=?",
+                                    (alliance_id, confirm_interaction.guild.id))
+            if not self.c_alliance.fetchone():
+                return False
+            return bool(revoke_alliance_grants(self.settings_db, alliance_id, admin_id))
+        except (sqlite3.Error, ValueError):
             return False
 
     async def check_for_updates(self):

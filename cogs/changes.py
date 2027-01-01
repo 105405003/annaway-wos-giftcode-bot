@@ -3,6 +3,38 @@ from discord.ext import commands
 import sqlite3
 from datetime import datetime
 from i18n_manager import i18n, _
+from utils.alliance_permissions import explicit_scope
+from contextlib import closing
+from utils.member_management_v2 import MemberStore, RosterError
+
+
+async def history_access(interaction, *, alliance_id=None, alliance_name=None, fid=None):
+    """Recheck live access before reading history or paging a cached roster."""
+    from .member_hub import permission_scope, notice
+    try:
+        store = MemberStore()
+        scope = permission_scope(interaction)
+        rows = store.alliances_for(interaction.guild_id, scope)
+        if alliance_id is not None:
+            rows = [row for row in rows if row["alliance_id"] == alliance_id]
+        if alliance_name is not None:
+            rows = [row for row in rows if row["name"] == alliance_name]
+        if fid is not None:
+            with store.connect() as db:
+                row = db.execute("SELECT alliance FROM users WHERE fid=?", (fid,)).fetchone()
+            rows = [r for r in rows if row and str(r["alliance_id"]) == str(row[0])]
+        if rows:
+            return True
+    except (RosterError, sqlite3.Error):
+        pass
+    await notice(interaction, "聯盟或成員已不在可查看範圍，請重新開啟選單。")
+    return False
+
+
+class ScopedHistoryView(discord.ui.View):
+    async def interaction_check(self, interaction):
+        return await history_access(interaction, alliance_name=getattr(self, "alliance_name", None))
+
 
 class Changes(commands.Cog):
     def __init__(self, bot):
@@ -112,121 +144,30 @@ class Changes(commands.Cog):
             return None
 
     async def get_admin_alliances(self, user_id: int, guild_id: int):
+        """Return only permitted alliances in the current server."""
+        if guild_id is None:
+            return [], [], False
         try:
-            # ✨ HOTFIX: 支援 Manager 角色（Discord 身分組驅動）
             guild = self.bot.get_guild(guild_id)
-            if guild:
-                member = guild.get_member(user_id)
-                if member:
-                    has_manager_role = discord.utils.get(member.roles, name="Annaway_Manager") is not None
-                    has_admin_role = discord.utils.get(member.roles, name="Annaway_Admin") is not None
-                    
-                    print(f"[changes.get_admin_alliances] 用戶: {member.display_name}")
-                    print(f"[changes.get_admin_alliances] Manager: {has_manager_role}, Admin: {has_admin_role}")
-                    
-                    if has_manager_role or has_admin_role:
-                        with sqlite3.connect('db/alliance.sqlite') as alliance_db:
-                            cursor = alliance_db.cursor()
-                            cursor.execute(
-                                "SELECT alliance_id, name FROM alliance_list WHERE discord_server_id = ? ORDER BY name",
-                                (guild_id,)
-                            )
-                            alliances = cursor.fetchall()
-                            print(f"[changes.get_admin_alliances] 找到 {len(alliances)} 個聯盟")
-                            
-                            is_global = has_admin_role
-                            special_alliances = []
-                            
-                            if has_manager_role and not has_admin_role:
-                                with sqlite3.connect('db/settings.sqlite') as settings_db:
-                                    settings_cursor = settings_db.cursor()
-                                    settings_cursor.execute(
-                                        "SELECT alliances_id FROM adminserver WHERE admin = ?",
-                                        (user_id,)
-                                    )
-                                    special_ids = [row[0] for row in settings_cursor.fetchall()]
-                                    if special_ids:
-                                        placeholders = ','.join('?' * len(special_ids))
-                                        cursor.execute(
-                                            f"SELECT alliance_id, name FROM alliance_list WHERE alliance_id IN ({placeholders}) AND discord_server_id = ? ORDER BY name",
-                                            special_ids + [guild_id]
-                                        )
-                                        special_alliances = cursor.fetchall()
-                            
-                            if has_manager_role and not has_admin_role and special_alliances:
-                                return special_alliances, special_alliances, False
-                            else:
-                                return alliances, special_alliances, is_global
-            
-            # 舊邏輯（資料庫驅動）
-            with sqlite3.connect('db/settings.sqlite') as settings_db:
-                cursor = settings_db.cursor()
-                cursor.execute("SELECT is_initial FROM admin WHERE id = ?", (user_id,))
-                admin_result = cursor.fetchone()
-                
-                if not admin_result:
-                    print(f"[changes.get_admin_alliances] User {user_id} 沒有在 admin 表中，也沒有 Discord 角色")
+            member = guild.get_member(user_id) if guild else None
+            roles = {role.name for role in member.roles} if member else set()
+            with closing(sqlite3.connect("file:db/settings.sqlite?mode=ro", uri=True, timeout=2)) as settings:
+                row = settings.execute("SELECT is_initial FROM admin WHERE id=?", (user_id,)).fetchone()
+                privileged = "Annaway_Admin" in roles or bool(row and row[0] == 1)
+                if not privileged and "Annaway_Manager" not in roles and row is None:
                     return [], [], False
-                    
-                is_initial = admin_result[0]
-                
-            if is_initial == 1:
-                with sqlite3.connect('db/alliance.sqlite') as alliance_db:
-                    cursor = alliance_db.cursor()
-                    # ✨ A1 FIX: 全域管理員也只能看到當前 guild 的聯盟
-                    cursor.execute(
-                        "SELECT alliance_id, name FROM alliance_list WHERE discord_server_id = ? ORDER BY name",
-                        (guild_id,)
-                    )
-                    alliances = cursor.fetchall()
-                    return alliances, [], True
-            
-            server_alliances = []
-            special_alliances = []
-            
-            with sqlite3.connect('db/alliance.sqlite') as alliance_db:
-                cursor = alliance_db.cursor()
-                cursor.execute("""
-                    SELECT DISTINCT alliance_id, name 
-                    FROM alliance_list 
-                    WHERE discord_server_id = ?
-                    ORDER BY name
-                """, (guild_id,))
-                server_alliances = cursor.fetchall()
-            
-            with sqlite3.connect('db/settings.sqlite') as settings_db:
-                cursor = settings_db.cursor()
-                cursor.execute("""
-                    SELECT alliances_id 
-                    FROM adminserver 
-                    WHERE admin = ?
-                """, (user_id,))
-                special_alliance_ids = cursor.fetchall()
-                
-            if special_alliance_ids:
-                with sqlite3.connect('db/alliance.sqlite') as alliance_db:
-                    cursor = alliance_db.cursor()
-                    placeholders = ','.join('?' * len(special_alliance_ids))
-                    cursor.execute(f"""
-                        SELECT DISTINCT alliance_id, name
-                        FROM alliance_list
-                        WHERE alliance_id IN ({placeholders})
-                        ORDER BY name
-                    """, [aid[0] for aid in special_alliance_ids])
-                    special_alliances = cursor.fetchall()
-            
-            all_alliances = list({(aid, name) for aid, name in (server_alliances + special_alliances)})
-            
-            if not all_alliances and not special_alliances:
-                return [], [], False
-            
-            return all_alliances, special_alliances, False
-                
-        except Exception as e:
-            print(f"Error in get_admin_alliances: {e}")
+                scope = None if privileged else explicit_scope(settings, user_id)
+            with closing(sqlite3.connect("file:db/alliance.sqlite?mode=ro", uri=True, timeout=2)) as db:
+                rows = db.execute("SELECT alliance_id,name FROM alliance_list WHERE discord_server_id=? ORDER BY name",
+                                  (guild_id,)).fetchall()
+            visible = [row for row in rows if scope is None or row[0] in scope]
+            return visible, visible if scope is not None else [], privileged
+        except sqlite3.Error:
             return [], [], False
 
     async def show_furnace_history(self, interaction: discord.Interaction, fid: int):
+        if not await history_access(interaction, fid=fid):
+            return
         try:
             self.cursor.execute("""
                 SELECT old_furnace_lv, new_furnace_lv, change_date 
@@ -271,7 +212,7 @@ class Changes(commands.Cog):
                     inline=False
                 )
 
-            await interaction.followup.send(embed=embed)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
         except Exception as e:
             print(f"Error in show_furnace_history: {e}")
@@ -281,6 +222,8 @@ class Changes(commands.Cog):
             )
 
     async def show_nickname_history(self, interaction: discord.Interaction, fid: int):
+        if not await history_access(interaction, fid=fid):
+            return
         try:
             self.cursor.execute("""
                 SELECT old_nickname, new_nickname, change_date 
@@ -323,7 +266,7 @@ class Changes(commands.Cog):
                     inline=False
                 )
 
-            await interaction.followup.send(embed=embed)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
         except Exception as e:
             print(f"Error in show_nickname_history: {e}")
@@ -333,6 +276,8 @@ class Changes(commands.Cog):
             )
 
     async def show_member_list_nickname(self, interaction: discord.Interaction, alliance_id: int):
+        if not await history_access(interaction, alliance_id=alliance_id):
+            return
         try:
             guild_id = interaction.guild.id if interaction.guild else -1
             with sqlite3.connect('db/alliance.sqlite') as alliance_db:
@@ -388,6 +333,8 @@ class Changes(commands.Cog):
             )
 
     async def show_recent_changes(self, interaction: discord.Interaction, alliance_name: str, hours: int):
+        if not await history_access(interaction, alliance_name=alliance_name):
+            return
         try:
             guild_id = interaction.guild.id if interaction.guild else -1
             with sqlite3.connect('db/alliance.sqlite') as alliance_db:
@@ -424,7 +371,7 @@ class Changes(commands.Cog):
             chunks = [changes[i:i + 25] for i in range(0, len(changes), 25)]
             
             view = RecentChangesView(chunks, members, self.level_mapping, alliance_name, hours)
-            await interaction.followup.send(embed=view.get_embed(), view=view)
+            await interaction.followup.send(embed=view.get_embed(), view=view, ephemeral=True)
 
         except Exception as e:
             print(f"Error in show_recent_changes: {e}")
@@ -434,6 +381,8 @@ class Changes(commands.Cog):
             )
 
     async def show_recent_nickname_changes(self, interaction: discord.Interaction, alliance_name: str, hours: int):
+        if not await history_access(interaction, alliance_name=alliance_name):
+            return
         try:
             guild_id = interaction.guild.id if interaction.guild else -1
             with sqlite3.connect('db/alliance.sqlite') as alliance_db:
@@ -474,7 +423,7 @@ class Changes(commands.Cog):
             chunks = [changes[i:i + 25] for i in range(0, len(changes), 25)]
             
             view = RecentNicknameChangesView(chunks, members, alliance_name, hours)
-            await interaction.followup.send(embed=view.get_embed(), view=view)
+            await interaction.followup.send(embed=view.get_embed(), view=view, ephemeral=True)
 
         except Exception as e:
             print(f"Error in show_recent_nickname_changes: {e}")
@@ -483,7 +432,7 @@ class Changes(commands.Cog):
                 ephemeral=True
             )
 
-class HistoryView(discord.ui.View):
+class HistoryView(ScopedHistoryView):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
@@ -616,6 +565,8 @@ class HistoryView(discord.ui.View):
                 pass
 
     async def member_callback(self, interaction: discord.Interaction, alliance_id: int):
+        if not await history_access(interaction, alliance_id=alliance_id):
+            return
         try:
             with sqlite3.connect('db/users.sqlite') as users_db:
                 cursor = users_db.cursor()
@@ -873,7 +824,7 @@ class HistoryView(discord.ui.View):
                 ephemeral=True
             )
 
-class MemberListView(discord.ui.View):
+class MemberListView(ScopedHistoryView):
     def __init__(self, cog, members, alliance_name):
         super().__init__()
         self.cog = cog
@@ -1099,7 +1050,7 @@ class FurnaceHistoryFIDSearchModal(discord.ui.Modal, title="Search by FID"):
                     ephemeral=True
                 )
 
-class MemberListViewNickname(discord.ui.View):
+class MemberListViewNickname(ScopedHistoryView):
     def __init__(self, cog, members, alliance_name):
         super().__init__()
         self.cog = cog
@@ -1364,7 +1315,7 @@ class CustomTimeModal(discord.ui.Modal, title="Custom Time Range"):
                 ephemeral=True
             )
 
-class RecentChangesView(discord.ui.View):
+class RecentChangesView(ScopedHistoryView):
     def __init__(self, chunks, members, level_mapping, alliance_name, hours):
         super().__init__()
         self.chunks = chunks
@@ -1420,7 +1371,7 @@ class RecentChangesView(discord.ui.View):
         self.update_buttons()
         await interaction.response.edit_message(embed=self.get_embed(), view=self)
 
-class RecentNicknameChangesView(discord.ui.View):
+class RecentNicknameChangesView(ScopedHistoryView):
     def __init__(self, chunks, members, alliance_name, hours):
         super().__init__()
         self.chunks = chunks
@@ -1512,7 +1463,7 @@ class CustomTimeModalNickname(discord.ui.Modal, title="Custom Time Range"):
                 ephemeral=True
             )
 
-class AllianceSelectForHistoryView(discord.ui.View):
+class AllianceSelectForHistoryView(ScopedHistoryView):
     """專用於聯盟歷史的聯盟選擇視圖"""
     def __init__(self, alliances_with_counts, cog, page=0, context="furnace_history"):
         super().__init__(timeout=300)

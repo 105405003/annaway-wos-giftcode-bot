@@ -4,6 +4,7 @@ from discord import app_commands
 import sqlite3
 from i18n_manager import i18n, _
 from utils.permissions import requires_annaway_role, check_permission, check_guild_context
+from utils.alliance_permissions import explicit_scope, revoke_alliance_grants
 
 class PermissionManagement(commands.Cog):
     def __init__(self, bot):
@@ -77,8 +78,8 @@ class PermissionManagement(commands.Cog):
                     "🗑️ **移除權限** - 移除 Manager 的特定聯盟權限\n"
                     "━━━━━━━━━━━━━━━━━━━━━━\n\n"
                     "**說明：**\n"
-                    "• Manager 預設可以操作其所在伺服器的所有聯盟\n"
-                    "• 透過此功能可以讓 Manager 操作其他伺服器的特定聯盟\n"
+                    "• 未曾設定聯盟限制的 Manager 可操作所在伺服器的聯盟\n"
+                    "• 設定後僅限指定且屬於目前伺服器的聯盟；撤銷全部授權後不會恢復全部權限\n"
                     "• 全域管理員（Admin）不受限制"
                 ),
                 color=discord.Color.gold()
@@ -179,9 +180,11 @@ class PermissionManagement(commands.Cog):
                     # 獲取聯盟名稱
                     alliance_names = []
                     for aid in alliance_ids:
+                        if aid <= 0:
+                            continue
                         self.c_alliance.execute(
-                            "SELECT name FROM alliance_list WHERE alliance_id = ?",
-                            (aid,)
+                            "SELECT name FROM alliance_list WHERE alliance_id = ? AND discord_server_id = ?",
+                            (aid, interaction.guild_id)
                         )
                         result = self.c_alliance.fetchone()
                         if result:
@@ -190,7 +193,7 @@ class PermissionManagement(commands.Cog):
                     permissions_text.append(
                         f"**{user_name}** (`{admin_id}`)\n"
                         f"└ 可操作聯盟: {len(alliance_names)}\n"
-                        f"   {', '.join(alliance_names[:3])}"
+                        f"   {', '.join(alliance_names[:3]) if alliance_names else '本伺服器無授權'}"
                         f"{' ...' if len(alliance_names) > 3 else ''}\n"
                     )
             
@@ -214,11 +217,15 @@ class PermissionManagement(commands.Cog):
     async def show_remove_permission_menu(self, interaction: discord.Interaction):
         """顯示移除權限選單"""
         try:
-            # 獲取有權限設定的管理員
-            self.c_settings.execute("""
-                SELECT DISTINCT admin FROM adminserver
-            """)
-            managers = [(row[0], 0) for row in self.c_settings.fetchall()]
+            # 只列目前伺服器內真正可撤銷的授權。0 不是聯盟。
+            if interaction.guild_id is None:
+                await interaction.response.send_message("請於伺服器內操作。", ephemeral=True)
+                return
+            local_ids = {row[0] for row in self.c_alliance.execute(
+                "SELECT alliance_id FROM alliance_list WHERE discord_server_id=? AND alliance_id>0",
+                (interaction.guild_id,))}
+            grants = self.c_settings.execute("SELECT admin,alliances_id FROM adminserver").fetchall()
+            managers = [(uid, 0) for uid in sorted({uid for uid, aid in grants if aid in local_ids})]
             
             if not managers:
                 await interaction.response.send_message(
@@ -248,6 +255,18 @@ class PermissionManagement(commands.Cog):
     async def assign_alliance_to_manager(self, interaction, manager_id, alliance_id):
         """指定聯盟給 Manager"""
         try:
+            if not await check_permission(interaction, admin_only=True):
+                return
+            if interaction.guild is None or type(alliance_id) is not int or alliance_id <= 0:
+                await interaction.response.send_message("無效的聯盟或伺服器。", ephemeral=True)
+                return
+            self.c_alliance.execute("SELECT name FROM alliance_list WHERE alliance_id=? AND discord_server_id=?",
+                                    (alliance_id, interaction.guild.id))
+            alliance = self.c_alliance.fetchone()
+            if not alliance:
+                await interaction.response.send_message("找不到本伺服器的聯盟，請重新開啟選單。", ephemeral=True)
+                return
+            alliance_name = alliance[0]
             # 檢查是否已存在
             self.c_settings.execute("""
                 SELECT id FROM adminserver WHERE admin = ? AND alliances_id = ?
@@ -265,13 +284,6 @@ class PermissionManagement(commands.Cog):
                 INSERT INTO adminserver (admin, alliances_id) VALUES (?, ?)
             """, (manager_id, alliance_id))
             self.conn_settings.commit()
-            
-            # 獲取聯盟名稱
-            self.c_alliance.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?",
-                (alliance_id,)
-            )
-            alliance_name = self.c_alliance.fetchone()[0]
             
             # 獲取用戶名稱
             try:
@@ -304,33 +316,28 @@ class PermissionManagement(commands.Cog):
     async def remove_alliance_from_manager(self, interaction, manager_id, alliance_id):
         """移除 Manager 的聯盟權限"""
         try:
-            # 移除權限
-            self.c_settings.execute("""
-                DELETE FROM adminserver WHERE admin = ? AND alliances_id = ?
-            """, (manager_id, alliance_id))
-            self.conn_settings.commit()
-            
-            if self.c_settings.rowcount == 0:
+            if not await check_permission(interaction, admin_only=True):
+                return
+            if interaction.guild is None or type(alliance_id) is not int or alliance_id <= 0:
+                await interaction.response.send_message("無效的聯盟或伺服器。", ephemeral=True)
+                return
+            self.c_alliance.execute("SELECT name FROM alliance_list WHERE alliance_id=? AND discord_server_id=?",
+                                    (alliance_id, interaction.guild.id))
+            alliance = self.c_alliance.fetchone()
+            if not alliance:
+                await interaction.response.send_message("找不到本伺服器的聯盟，請重新開啟選單。", ephemeral=True)
+                return
+            alliance_name = alliance[0]
+            removed = revoke_alliance_grants(self.conn_settings, alliance_id, manager_id)
+            if not removed:
                 await interaction.response.send_message(
                     "ℹ️ 該權限不存在或已被移除",
                     ephemeral=True
                 )
                 return
-            
-            # 獲取聯盟名稱 (guild-aware)
-            guild_id = interaction.guild.id if interaction.guild else None
-            if guild_id:
-                self.c_alliance.execute(
-                    "SELECT name FROM alliance_list WHERE alliance_id = ? AND discord_server_id = ?",
-                    (alliance_id, guild_id)
-                )
-            else:
-                self.c_alliance.execute(
-                    "SELECT name FROM alliance_list WHERE alliance_id = ? AND discord_server_id = -1",
-                    (alliance_id,)
-                )
-            result = self.c_alliance.fetchone()
-            alliance_name = result[0] if result else f"聯盟 {alliance_id}"
+            scope = explicit_scope(self.conn_settings, manager_id)
+            summary = ("目前沒有任何聯盟授權，不會自動恢復全部權限。"
+                       if not scope else "該 Manager 已無法操作此聯盟。")
             
             # 獲取用戶名稱
             try:
@@ -344,7 +351,7 @@ class PermissionManagement(commands.Cog):
                 description=(
                     f"**Manager:** {user_name} (`{manager_id}`)\n"
                     f"**聯盟:** {alliance_name} (ID: {alliance_id})\n\n"
-                    f"該 Manager 已無法操作此聯盟。"
+                    f"{summary}"
                 ),
                 color=discord.Color.green()
             )
@@ -508,13 +515,13 @@ class ManagerSelectView(discord.ui.View):
         try:
             # 獲取該 Manager 有權限的聯盟
             self.cog.c_settings.execute("""
-                SELECT alliances_id FROM adminserver WHERE admin = ?
+                SELECT alliances_id FROM adminserver WHERE admin = ? AND alliances_id > 0
             """, (manager_id,))
             alliance_ids = [row[0] for row in self.cog.c_settings.fetchall()]
             
             if not alliance_ids:
                 await interaction.response.send_message(
-                    "ℹ️ 該 Manager 沒有任何特殊權限設定",
+                    "ℹ️ 該 Manager 目前沒有可撤銷的聯盟授權。",
                     ephemeral=True
                 )
                 return
@@ -523,13 +530,16 @@ class ManagerSelectView(discord.ui.View):
             alliances = []
             for aid in alliance_ids:
                 self.cog.c_alliance.execute(
-                    "SELECT alliance_id, name FROM alliance_list WHERE alliance_id = ?",
-                    (aid,)
+                    "SELECT alliance_id, name FROM alliance_list WHERE alliance_id = ? AND discord_server_id = ?",
+                    (aid, interaction.guild_id)
                 )
                 result = self.cog.c_alliance.fetchone()
                 if result:
                     alliances.append(result)
             
+            if not alliances:
+                await interaction.response.send_message("ℹ️ 該 Manager 在此伺服器沒有可撤銷的聯盟授權。", ephemeral=True)
+                return
             view = AllianceSelectForPermissionView(alliances, self.cog, manager_id, context="remove")
             embed = discord.Embed(
                 title="🗑️ 選擇要移除的聯盟",
