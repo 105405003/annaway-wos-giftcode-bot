@@ -2,12 +2,15 @@
 import ast
 import contextlib
 import io
+import os
+import sys
+from datetime import datetime, timezone
 import sqlite3
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from test_phase2_members import Fixture, ROOT, interaction, load_hub
+from test_phase2_members import Fixture, ROOT, View, Modal, Button, fake_discord, interaction, load_hub
 from utils.alliance_permissions import explicit_scope, revoke_alliance_grants
 from utils.member_management_v2 import RosterError
 
@@ -139,12 +142,101 @@ def click(uid=8, guild=101, role="Annaway_Admin", aid=None):
     return i
 
 
+def install_offline_discord(test):
+    """Only emulate Discord's UI/transport; never stub permissions or SQLite."""
+    discord = fake_discord()
+
+    def decorator(**kwargs):
+        return lambda fn: fn
+
+    def button(**kwargs):
+        def decorate(fn):
+            fn._offline_button = kwargs
+            return fn
+        return decorate
+
+    class DecoratedView(View):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            for cls in reversed(type(self).__mro__):
+                for name, fn in vars(cls).items():
+                    options = getattr(fn, "_offline_button", None)
+                    if options is not None:
+                        item = Button(**options)
+
+                        async def callback(interaction, fn=fn, item=item):
+                            return await fn(self, interaction, item)
+
+                        item.callback = callback
+                        setattr(self, name, item)
+                        self.add_item(item)
+
+    class TitledModal(Modal):
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__()
+
+    class Cog:
+        listener = staticmethod(decorator)
+
+    class InteractionResponded(Exception):
+        pass
+
+    discord.ui.View = DecoratedView
+    discord.ui.Modal = TitledModal
+    discord.ui.button = button
+    discord.app_commands = SimpleNamespace(command=decorator)
+    discord.ext = SimpleNamespace(commands=SimpleNamespace(Cog=Cog))
+    discord.Member = discord.User = discord.Guild = discord.TextChannel = discord.Message = object
+    discord.InteractionResponded = InteractionResponded
+    discord.ButtonStyle.grey = discord.ButtonStyle.secondary
+    discord.Color = SimpleNamespace(blue=lambda: 1, green=lambda: 2, red=lambda: 3,
+                                    grey=lambda: 4, gold=lambda: 5, purple=lambda: 6, orange=lambda: 7)
+    discord.utils.get = lambda items, **attrs: next(
+        (item for item in items if all(getattr(item, name) == value for name, value in attrs.items())), None)
+    discord.utils.utcnow = lambda: datetime.now(timezone.utc)
+
+    # Restore imports and package attributes on cleanup so other tests retain
+    # their own Discord doubles, or the real library when installed.
+    modules = ("cogs.alliance", "cogs.permission_management", "cogs.statistics",
+               "cogs.changes", "cogs.member_hub", "permission_manager",
+               "utils.permissions")
+    parents = {name: dict(vars(sys.modules[name])) for name in ("cogs", "utils") if name in sys.modules}
+    def restore_parents():
+        for name, saved in parents.items():
+            namespace = vars(sys.modules[name])
+            for key in tuple(namespace):
+                if key not in saved:
+                    del namespace[key]
+            namespace.update(saved)
+
+    test.addCleanup(restore_parents)
+    patcher = patch.dict(sys.modules, {"discord": discord, "discord.ext": discord.ext,
+                                      "discord.ext.commands": discord.ext.commands})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    for name in modules:
+        sys.modules.pop(name, None)
+        parent, _, child = name.rpartition(".")
+        if parent in sys.modules:
+            vars(sys.modules[parent]).pop(child, None)
+
+
 class InteractionTests(ScopeFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.setup_scope()
         self.addCleanup(self.cleanup_roster)
-        # Real discord.py View, Select and Embed definitions. Interaction
-        # responses and fetches are strictly offline doubles.
+        # Use real discord.py when available; the pinned release runner
+        # deliberately installs no Discord package. Both paths exercise the
+        # same production callbacks with real temporary SQLite databases.
+        if os.getenv("WOS_TEST_FAKE_DISCORD") == "1":
+            install_offline_discord(self)
+        else:
+            try:
+                import discord
+            except ModuleNotFoundError as exc:
+                if exc.name != "discord":
+                    raise
+                install_offline_discord(self)
         from cogs.alliance import Alliance
         from cogs.permission_management import PermissionManagement
         self.alliance = Alliance(None, sqlite3.connect("db/alliance.sqlite"))
