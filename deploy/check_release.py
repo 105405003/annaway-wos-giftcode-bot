@@ -16,6 +16,8 @@ import sys
 
 ALLOWED = (
     "cogs/alliance.py",
+    "cogs/bot_operations.py",
+    "cogs/changes.py",
     "cogs/gift_hub.py",
     "cogs/gift_operations.py",
     "cogs/health_hub.py",
@@ -23,12 +25,16 @@ ALLOWED = (
     "cogs/member_hub.py",
     "cogs/operations_home.py",
     "cogs/ops_hub.py",
+    "cogs/permission_management.py",
     "cogs/player_hub.py",
     "cogs/portfolio_hub.py",
+    "cogs/statistics.py",
     "cogs/system_monitor_hub.py",
+    "utils/alliance_permissions.py",
     "utils/discord_panel.py",
     "utils/operations_home.py",
     "utils/panel_navigation.py",
+    "utils/permissions.py",
 )
 MAX_MANIFEST = 8 * 1024
 MAX_SOURCE = 512 * 1024

@@ -8,6 +8,7 @@ from i18n_manager import i18n, _
 from permission_manager import permission_manager, PermissionLevel
 from utils.member_management_v2 import positive, RosterError
 from utils.discord_panel import render_private, defer_private
+from utils.alliance_permissions import revoke_alliance_grants
 from utils.permissions import (
     requires_annaway_role,
     requires_annaway_role_button,
@@ -131,14 +132,11 @@ class Alliance(commands.Cog):
             await interaction.response.send_message(_("command_server_only", "ERRORS"), ephemeral=True)
             return
 
-        # Permission already checked by @requires_annaway_role decorator
-        user_id = interaction.user.id
-        self.c_settings.execute("SELECT id, is_initial FROM admin WHERE id = ?", (user_id,))
-        admin = self.c_settings.fetchone()
-        is_initial = admin[1] if admin else 0
         guild_id = interaction.guild.id
 
         try:
+            from .member_hub import permission_scope
+            allowed = permission_scope(interaction)
             # ✨ A1 FIX: 所有用戶（包括 global admin）都只能看到當前 guild 的聯盟
             query = """
                 SELECT a.alliance_id, a.name, COALESCE(s.interval, 0) as interval, a.kid
@@ -149,7 +147,7 @@ class Alliance(commands.Cog):
             """
             self.c.execute(query, (guild_id,))
 
-            alliances = self.c.fetchall()
+            alliances = [row for row in self.c.fetchall() if allowed is None or row[0] in allowed]
 
             alliance_list = ""
             for alliance_id, name, interval, kid in alliances:
@@ -1006,9 +1004,14 @@ class Alliance(commands.Cog):
 
     async def alliance_delete_callback(self, interaction: discord.Interaction):
         try:
-            alliance_id = int(interaction.data["values"][0])
-            guild_id = interaction.guild.id if interaction.guild else -1
-            
+            if not await check_permission(interaction, admin_only=True):
+                return
+            alliance_id = positive(interaction.data["values"][0], "聯盟 ID")
+            if interaction.guild is None:
+                await interaction.response.send_message("請於伺服器內操作。", ephemeral=True)
+                return
+            guild_id = interaction.guild.id
+            owner_id = interaction.user.id
             # 確保聯盟屬於當前 guild
             self.c.execute("SELECT name FROM alliance_list WHERE alliance_id = ? AND discord_server_id = ?", (alliance_id, guild_id))
             alliance_data = self.c.fetchone()
@@ -1057,9 +1060,27 @@ class Alliance(commands.Cog):
             
             async def confirm_callback(button_interaction: discord.Interaction):
                 try:
-                    self.c.execute("DELETE FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
+                    if (button_interaction.guild_id != guild_id
+                            or button_interaction.user.id != owner_id):
+                        await button_interaction.response.send_message("請由原操作者於原伺服器重新開啟刪除選單。", ephemeral=True)
+                        return
+                    if not await check_permission(button_interaction, admin_only=True):
+                        return
+                    self.c.execute("SELECT name FROM alliance_list WHERE alliance_id=? AND discord_server_id=?", (alliance_id, guild_id))
+                    if self.c.fetchone() != (alliance_name,):
+                        await button_interaction.response.send_message("聯盟已變更，請重新開啟刪除選單。", ephemeral=True)
+                        return
+                    # Commit the permission revocation before deleting the alliance.
+                    # If a later legacy cleanup fails, access remains restricted.
+                    admin_server_count = revoke_alliance_grants(self.conn_settings, alliance_id)
+                    self.c.execute("DELETE FROM alliance_list WHERE alliance_id = ? AND discord_server_id = ?", (alliance_id, guild_id))
                     alliance_count = self.c.rowcount
-                    
+                    if alliance_count != 1:
+                        self.conn.rollback()
+                        await button_interaction.response.send_message(
+                            "聯盟已變更，已停止刪除；請核對授權。", ephemeral=True)
+                        return
+
                     self.c.execute("DELETE FROM alliancesettings WHERE alliance_id = ?", (alliance_id,))
                     admin_settings_count = self.c.rowcount
                     
@@ -1068,10 +1089,6 @@ class Alliance(commands.Cog):
                     self.c_users.execute("DELETE FROM users WHERE alliance = ?", (alliance_id,))
                     users_count_deleted = self.c_users.rowcount
                     self.conn_users.commit()
-
-                    self.c_settings.execute("DELETE FROM adminserver WHERE alliances_id = ?", (alliance_id,))
-                    admin_server_count = self.c_settings.rowcount
-                    self.conn_settings.commit()
 
                     self.c_giftcode.execute("DELETE FROM giftcode_channel WHERE alliance_id = ?", (alliance_id,))
                     gift_channels_count = self.c_giftcode.rowcount
@@ -1101,9 +1118,13 @@ class Alliance(commands.Cog):
                     await button_interaction.response.edit_message(embed=cleanup_embed, view=None)
                     
                 except Exception as e:
+                    for conn in (self.conn, self.conn_users, self.conn_giftcode):
+                        if conn.in_transaction:
+                            conn.rollback()
+                    print(f"Alliance deletion incomplete: {type(e).__name__}")
                     error_embed = discord.Embed(
                         title="❌ 錯誤",
-                        description=f"刪除聯盟時發生錯誤：{str(e)}",
+                        description="刪除聯盟未完整完成。聯盟授權可能已安全撤銷，請先核對資料與權限再操作。",
                         color=discord.Color.red()
                     )
                     await button_interaction.response.edit_message(embed=error_embed, view=None)
