@@ -15,7 +15,7 @@ from utils.panel_navigation import Navigation, check_current, visit
 from utils.portfolio_dashboard import technical_actions
 from utils.system_monitor import runtime_state
 
-HOME_VERSION = "20.2.1"
+HOME_VERSION = "20.2.2"
 STORE = OperationsHomeStore()
 LOG = logging.getLogger(__name__)
 PREFIX = "annaway_home:"

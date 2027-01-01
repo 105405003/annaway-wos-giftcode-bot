@@ -13,6 +13,8 @@ from typing import Optional, Callable
 import logging
 import sqlite3
 import os
+from contextlib import closing
+from utils.alliance_permissions import explicit_scope
 
 logger = logging.getLogger('permissions')
 
@@ -180,24 +182,34 @@ async def check_permission(
     
     # --- 2. 查 DB，看是不是「全域管理員」(is_initial = 1) ---
     is_global_admin_db = False
+    manager_has_scope = False
+    manager_scope_denied = False
     try:
-        conn = sqlite3.connect("db/settings.sqlite")
-        cur = conn.cursor()
-        cur.execute("SELECT is_initial FROM admin WHERE id = ?", (user.id,))
-        row = cur.fetchone()
-        is_global_admin_db = bool(row and row[0] == 1)
-        conn.close()
-    except Exception as e:
-        print(f"[PERMISSION DEBUG] DB error in check_permission: {e}")
-    
+        with closing(sqlite3.connect("file:db/settings.sqlite?mode=ro", uri=True, timeout=2)) as conn:
+            row = conn.execute("SELECT is_initial FROM admin WHERE id = ?", (user.id,)).fetchone()
+            is_global_admin_db = bool(row and row[0] == 1)
+            if has_manager_role and not has_admin_role and not is_global_admin_db and not admin_only:
+                scope = explicit_scope(conn, user.id)
+                if scope is None:
+                    manager_has_scope = True  # existing role-only Manager
+                elif scope:
+                    with closing(sqlite3.connect("file:db/alliance.sqlite?mode=ro", uri=True, timeout=2)) as alliances:
+                        current = alliances.execute("SELECT alliance_id FROM alliance_list WHERE discord_server_id=?", (guild.id,))
+                        manager_has_scope = any(row[0] in scope for row in current)
+                # Explicitly empty or foreign/stale-only scope is not a grant.
+                manager_scope_denied = scope is not None and not manager_has_scope
+    except sqlite3.Error as e:
+        print(f"[PERMISSION DEBUG] DB error in check_permission: {type(e).__name__}")
+
     # --- 3. 判斷是否允許 ---
     if admin_only:
-        # Admin-only: 需要 Annaway_Admin 或 DB is_initial=1
         allowed = has_admin_role or is_global_admin_db
     else:
-        # Manager 級：Admin / Manager / 全域管理員 都可以
-        allowed = has_admin_role or has_manager_role or is_global_admin_db
-    
+        allowed = has_admin_role or is_global_admin_db or (has_manager_role and manager_has_scope)
+
+    if manager_scope_denied and not allowed:
+        PERMISSION_ERROR_MESSAGE = "❌ 你目前沒有此伺服器的聯盟管理授權，請聯絡管理員重新授權。"
+
     # --- 4. Debug log（方便排錯）---
     custom_id = "unknown"
     try:
